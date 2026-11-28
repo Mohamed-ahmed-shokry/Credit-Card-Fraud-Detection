@@ -146,3 +146,161 @@ class AuthProbeEvent:
             attempted_at=str(payload.get("attempted_at", _utc_now_iso())),
             metadata=dict(payload.get("metadata", {})),
         )
+
+
+@dataclass(slots=True)
+class CardTestingSignal:
+    """Individual card-testing or BIN enumeration risk signal."""
+
+    signal_type: CardTestingSignalType | str
+    severity: float
+    detail: str
+    evidence: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.signal_type, CardTestingSignalType):
+            self.signal_type = CardTestingSignalType(str(self.signal_type).lower())
+        self.severity = round(_clamp(self.severity), 4)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "signal_type": CardTestingSignalType(self.signal_type).value,
+            "severity": self.severity,
+            "detail": self.detail,
+            "evidence": dict(self.evidence),
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> CardTestingSignal:
+        return cls(
+            signal_type=CardTestingSignalType(str(payload["signal_type"]).lower()),
+            severity=float(payload.get("severity", 0.0)),
+            detail=str(payload.get("detail", "")),
+            evidence=dict(payload.get("evidence", {})),
+        )
+
+
+@dataclass(slots=True)
+class BinThrottleRule:
+    """Reversible BIN or IP throttle rule applied during a card-testing attack."""
+
+    target_type: str
+    target_value: str
+    reason: str
+    tenant_id: str = "default"
+    throttle_id: str = field(default_factory=lambda: f"thr_{uuid4().hex[:12]}")
+    status: ThrottleStatus | str = ThrottleStatus.ACTIVE
+    duration_minutes: int = 60
+    created_at: str = field(default_factory=_utc_now_iso)
+    lifted_at: str | None = None
+    lift_note: str = ""
+
+    def __post_init__(self) -> None:
+        self.target_type = self.target_type.strip().lower()
+        self.target_value = self.target_value.strip()
+        if self.target_type not in {"bin", "ip", "merchant"} or not self.target_value:
+            raise ValueError("target_type must be 'bin', 'ip', or 'merchant' with non-empty value")
+        if not isinstance(self.status, ThrottleStatus):
+            self.status = ThrottleStatus(str(self.status).lower())
+        self.duration_minutes = max(1, int(self.duration_minutes))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "throttle_id": self.throttle_id,
+            "target_type": self.target_type,
+            "target_value": self.target_value,
+            "reason": self.reason,
+            "tenant_id": self.tenant_id,
+            "status": ThrottleStatus(self.status).value,
+            "duration_minutes": self.duration_minutes,
+            "created_at": self.created_at,
+            "lifted_at": self.lifted_at,
+            "lift_note": self.lift_note,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> BinThrottleRule:
+        return cls(
+            throttle_id=str(payload.get("throttle_id", f"thr_{uuid4().hex[:12]}")),
+            target_type=str(payload["target_type"]),
+            target_value=str(payload["target_value"]),
+            reason=str(payload.get("reason", "")),
+            tenant_id=str(payload.get("tenant_id", "default")),
+            status=ThrottleStatus(str(payload.get("status", "active")).lower()),
+            duration_minutes=int(payload.get("duration_minutes", 60)),
+            created_at=str(payload.get("created_at", _utc_now_iso())),
+            lifted_at=str(payload["lifted_at"]) if payload.get("lifted_at") is not None else None,
+            lift_note=str(payload.get("lift_note", "")),
+        )
+
+
+@dataclass(slots=True)
+class CardTestingAssessment:
+    """Calibrated card-testing risk assessment and mitigation recommendation."""
+
+    probe_id: str
+    card_hash: str
+    bin_prefix: str
+    merchant_id: str
+    ip_address: str
+    amount: float
+    risk_score: float
+    risk_level: CardTestingRiskLevel | str
+    action: CardTestingAction | str
+    tenant_id: str = "default"
+    assessment_id: str = field(default_factory=lambda: f"cta_{uuid4().hex[:12]}")
+    signals: list[CardTestingSignal] = field(default_factory=list)
+    throttle_id: str | None = None
+    case_id: str | None = None
+    assessed_at: str = field(default_factory=_utc_now_iso)
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.risk_score = round(_clamp(self.risk_score), 4)
+        if not isinstance(self.risk_level, CardTestingRiskLevel):
+            self.risk_level = CardTestingRiskLevel(str(self.risk_level).lower())
+        if not isinstance(self.action, CardTestingAction):
+            self.action = CardTestingAction(str(self.action).lower())
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "assessment_id": self.assessment_id,
+            "probe_id": self.probe_id,
+            "card_hash": self.card_hash,
+            "bin_prefix": self.bin_prefix,
+            "merchant_id": self.merchant_id,
+            "ip_address": self.ip_address,
+            "amount": self.amount,
+            "risk_score": self.risk_score,
+            "risk_level": CardTestingRiskLevel(self.risk_level).value,
+            "action": CardTestingAction(self.action).value,
+            "tenant_id": self.tenant_id,
+            "signals": [sig.to_dict() for sig in self.signals],
+            "throttle_id": self.throttle_id,
+            "case_id": self.case_id,
+            "assessed_at": self.assessed_at,
+            "metadata": dict(self.metadata),
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> CardTestingAssessment:
+        return cls(
+            assessment_id=str(payload.get("assessment_id", f"cta_{uuid4().hex[:12]}")),
+            probe_id=str(payload["probe_id"]),
+            card_hash=str(payload["card_hash"]),
+            bin_prefix=str(payload["bin_prefix"]),
+            merchant_id=str(payload["merchant_id"]),
+            ip_address=str(payload["ip_address"]),
+            amount=float(payload["amount"]),
+            risk_score=float(payload["risk_score"]),
+            risk_level=CardTestingRiskLevel(str(payload["risk_level"]).lower()),
+            action=CardTestingAction(str(payload["action"]).lower()),
+            tenant_id=str(payload.get("tenant_id", "default")),
+            signals=[CardTestingSignal.from_dict(item) for item in payload.get("signals", [])],
+            throttle_id=(
+                str(payload["throttle_id"]) if payload.get("throttle_id") is not None else None
+            ),
+            case_id=str(payload["case_id"]) if payload.get("case_id") is not None else None,
+            assessed_at=str(payload.get("assessed_at", _utc_now_iso())),
+            metadata=dict(payload.get("metadata", {})),
+        )
