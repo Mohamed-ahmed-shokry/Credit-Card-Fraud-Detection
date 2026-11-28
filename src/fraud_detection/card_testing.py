@@ -383,3 +383,53 @@ class MicroAuthStormAnalyzer:
             )
 
         return signals
+
+
+class BinEnumerationAnalyzer:
+    """Detects sequential multi-PAN BIN sweeps and rapid multi-card gateway stuffing."""
+
+    def __init__(
+        self,
+        *,
+        window_seconds: int = 300,
+        bin_distinct_cards_threshold: int = 3,
+        gateway_distinct_cards_threshold: int = 4,
+    ) -> None:
+        self.window_seconds = max(10, int(window_seconds))
+        self.bin_distinct_cards_threshold = max(2, int(bin_distinct_cards_threshold))
+        self.gateway_distinct_cards_threshold = max(2, int(gateway_distinct_cards_threshold))
+
+    def analyze(
+        self,
+        event: AuthProbeEvent,
+        recent_probes: list[AuthProbeEvent],
+    ) -> list[CardTestingSignal]:
+        window = _probes_in_window(event, recent_probes, self.window_seconds)
+        signals: list[CardTestingSignal] = []
+
+        bin_key = event.bin_prefix[:6]
+        same_bin_cards = {p.card_hash for p in [*window, event] if p.bin_prefix[:6] == bin_key}
+        if len(same_bin_cards) >= self.bin_distinct_cards_threshold:
+            severity = 0.9 if len(same_bin_cards) >= self.bin_distinct_cards_threshold * 2 else 0.72
+            signals.append(
+                CardTestingSignal(
+                    signal_type=CardTestingSignalType.BIN_SEQUENTIAL_SWEEP,
+                    severity=severity,
+                    detail=f"BIN {bin_key} probed across {len(same_bin_cards)} distinct cards.",
+                    evidence={"bin_prefix": bin_key, "distinct_cards": len(same_bin_cards)},
+                )
+            )
+
+        ip_cards = {p.card_hash for p in [*window, event] if p.ip_address == event.ip_address}
+        if len(ip_cards) >= self.gateway_distinct_cards_threshold:
+            severity = 0.88 if len(ip_cards) >= self.gateway_distinct_cards_threshold * 2 else 0.7
+            signals.append(
+                CardTestingSignal(
+                    signal_type=CardTestingSignalType.GATEWAY_STUFFING_VELOCITY,
+                    severity=severity,
+                    detail=f"IP {event.ip_address} probed {len(ip_cards)} distinct cards.",
+                    evidence={"ip_address": event.ip_address, "distinct_cards": len(ip_cards)},
+                )
+            )
+
+        return signals
