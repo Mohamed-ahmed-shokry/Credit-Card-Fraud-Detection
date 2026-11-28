@@ -9,8 +9,11 @@ and EventBus.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Any
+from uuid import uuid4
 
 
 def _utc_now_iso() -> str:
@@ -75,3 +78,71 @@ class ThrottleStatus(StrEnum):
 
     ACTIVE = "active"
     LIFTED = "lifted"
+
+
+@dataclass(slots=True)
+class AuthProbeEvent:
+    """Inbound card authorization probe for real-time card-testing evaluation."""
+
+    card_hash: str
+    bin_prefix: str
+    merchant_id: str
+    ip_address: str
+    amount: float
+    currency: str = "USD"
+    outcome: AuthOutcome | str = AuthOutcome.APPROVED
+    device_id: str | None = None
+    tenant_id: str = "default"
+    probe_id: str = field(default_factory=lambda: f"prb_{uuid4().hex[:12]}")
+    attempted_at: str = field(default_factory=_utc_now_iso)
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.card_hash = self.card_hash.strip()
+        self.bin_prefix = self.bin_prefix.strip()[:8]
+        self.merchant_id = self.merchant_id.strip()
+        self.ip_address = self.ip_address.strip()
+        if not self.card_hash or not self.bin_prefix or not self.merchant_id or not self.ip_address:
+            raise ValueError("card_hash, bin_prefix, merchant_id, and ip_address must not be empty")
+        self.amount = float(self.amount)
+        if self.amount < 0.0:
+            raise ValueError("amount must be non-negative")
+        self.currency = self.currency.strip().upper() or "USD"
+        if not isinstance(self.outcome, AuthOutcome):
+            self.outcome = AuthOutcome(str(self.outcome).lower())
+        if self.device_id is not None:
+            self.device_id = self.device_id.strip() or None
+        self.tenant_id = self.tenant_id.strip() or "default"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "probe_id": self.probe_id,
+            "card_hash": self.card_hash,
+            "bin_prefix": self.bin_prefix,
+            "merchant_id": self.merchant_id,
+            "ip_address": self.ip_address,
+            "amount": self.amount,
+            "currency": self.currency,
+            "outcome": AuthOutcome(self.outcome).value,
+            "device_id": self.device_id,
+            "tenant_id": self.tenant_id,
+            "attempted_at": self.attempted_at,
+            "metadata": dict(self.metadata),
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> AuthProbeEvent:
+        return cls(
+            probe_id=str(payload.get("probe_id", f"prb_{uuid4().hex[:12]}")),
+            card_hash=str(payload["card_hash"]),
+            bin_prefix=str(payload["bin_prefix"]),
+            merchant_id=str(payload["merchant_id"]),
+            ip_address=str(payload["ip_address"]),
+            amount=float(payload["amount"]),
+            currency=str(payload.get("currency", "USD")),
+            outcome=AuthOutcome(str(payload.get("outcome", "approved")).lower()),
+            device_id=(str(payload["device_id"]) if payload.get("device_id") is not None else None),
+            tenant_id=str(payload.get("tenant_id", "default")),
+            attempted_at=str(payload.get("attempted_at", _utc_now_iso())),
+            metadata=dict(payload.get("metadata", {})),
+        )
