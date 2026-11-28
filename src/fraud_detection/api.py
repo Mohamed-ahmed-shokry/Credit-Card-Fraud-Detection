@@ -94,6 +94,12 @@ from fraud_detection.automation_bridge import (
     BridgeRuleAction,
     CrossEngineAutomationBridge,
 )
+from fraud_detection.card_testing import (
+    AuthOutcome,
+    BinThrottleRule,
+    CardTestingAssessment,
+    CardTestingDefenseEngine,
+)
 from fraud_detection.cases import (
     CaseAssignmentError,
     CaseDisposition,
@@ -2932,6 +2938,91 @@ def _app_scam_hold_to_response(hold: ScamCoolingOffHold) -> AppScamHoldResponse:
     return AppScamHoldResponse(**hold.to_dict())
 
 
+class CardTestingEvaluateRequest(BaseModel):
+    """Request payload for evaluating an authorization probe for card-testing."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    card_hash: str = Field(..., min_length=1)
+    bin_prefix: str = Field(..., min_length=6)
+    merchant_id: str = Field(..., min_length=1)
+    ip_address: str = Field(..., min_length=1)
+    amount: float = Field(..., ge=0.0)
+    currency: str = Field(default="USD", min_length=1)
+    outcome: AuthOutcome = Field(default=AuthOutcome.APPROVED)
+    device_id: str | None = Field(default=None)
+    tenant_id: str = Field(default="default", min_length=1)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class CardTestingAssessmentResponse(BaseModel):
+    """Response payload for a card-testing evaluation."""
+
+    assessment_id: str
+    probe_id: str
+    card_hash: str
+    bin_prefix: str
+    merchant_id: str
+    ip_address: str
+    amount: float
+    risk_score: float
+    risk_level: str
+    action: str
+    tenant_id: str
+    signals: list[dict[str, Any]]
+    throttle_id: str | None = None
+    case_id: str | None = None
+    assessed_at: str
+    metadata: dict[str, Any]
+
+
+class CardTestingAssessmentListResponse(BaseModel):
+    """Paginated list of card-testing assessments."""
+
+    total_count: int
+    assessments: list[CardTestingAssessmentResponse]
+
+
+class CardTestingThrottleResponse(BaseModel):
+    """Response payload for a BIN/IP/merchant throttle rule."""
+
+    throttle_id: str
+    target_type: str
+    target_value: str
+    reason: str
+    tenant_id: str
+    status: str
+    duration_minutes: int
+    created_at: str
+    lifted_at: str | None = None
+    lift_note: str
+
+
+class CardTestingThrottleListResponse(BaseModel):
+    """Paginated list of BIN/IP/merchant throttle rules."""
+
+    total_count: int
+    throttles: list[CardTestingThrottleResponse]
+
+
+class CardTestingThrottleLiftRequest(BaseModel):
+    """Request payload for lifting an active card-testing throttle rule."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    note: str = Field(default="")
+
+
+def _card_testing_assessment_to_response(
+    assessment: CardTestingAssessment,
+) -> CardTestingAssessmentResponse:
+    return CardTestingAssessmentResponse(**assessment.to_dict())
+
+
+def _card_testing_throttle_to_response(rule: BinThrottleRule) -> CardTestingThrottleResponse:
+    return CardTestingThrottleResponse(**rule.to_dict())
+
+
 def create_app(
     *,
     model: FraudModel | None = None,
@@ -3026,6 +3117,7 @@ def create_app(
     wallet_engine: WalletFraudEngine | None = None,
     automation_bridge: CrossEngineAutomationBridge | None = None,
     app_scam_engine: AppScamDefenseEngine | None = None,
+    card_testing_engine: CardTestingDefenseEngine | None = None,
 ) -> FastAPI:
     """Create an application using an injected model or a trusted artifact path.
 
@@ -3666,6 +3758,24 @@ def create_app(
     app_scam_holds_counter = Counter(
         "fraud_app_scam_holds_total",
         "Total APP scam cooling-off holds placed or resolved.",
+        ["tenant_id", "status"],
+        registry=metrics_registry,
+    )
+    card_testing_evaluations_counter = Counter(
+        "fraud_card_testing_evaluations_total",
+        "Total card-testing and BIN enumeration probe evaluations performed.",
+        ["tenant_id", "risk_level", "action"],
+        registry=metrics_registry,
+    )
+    card_testing_signals_counter = Counter(
+        "fraud_card_testing_signals_total",
+        "Total card-testing signals detected by signal type.",
+        ["tenant_id", "signal_type"],
+        registry=metrics_registry,
+    )
+    card_testing_throttles_counter = Counter(
+        "fraud_card_testing_throttles_total",
+        "Total BIN/IP card-testing throttle rules applied or lifted.",
         ["tenant_id", "status"],
         registry=metrics_registry,
     )
@@ -4322,6 +4432,14 @@ def create_app(
         application.state.app_scam_evaluations_counter = app_scam_evaluations_counter
         application.state.app_scam_signals_counter = app_scam_signals_counter
         application.state.app_scam_holds_counter = app_scam_holds_counter
+        resolved_card_testing_engine = card_testing_engine or CardTestingDefenseEngine(
+            case_manager=application.state.case_manager,
+            event_bus=resolved_event_bus,
+        )
+        application.state.card_testing_engine = resolved_card_testing_engine
+        application.state.card_testing_evaluations_counter = card_testing_evaluations_counter
+        application.state.card_testing_signals_counter = card_testing_signals_counter
+        application.state.card_testing_throttles_counter = card_testing_throttles_counter
         application.state.audit_sink = resolved_audit_sink
         application.state.explanation_provider = explanation_provider
         application.state.fallback_mode = resolved_fallback_mode
