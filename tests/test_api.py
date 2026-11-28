@@ -7793,3 +7793,106 @@ def test_automation_bridge_app_scam_mule_correlation_api(
             },
         )
         assert err.status_code == 500
+
+
+def test_card_testing_api_end_to_end_and_metrics(api_context: tuple[Path, Any, Path]) -> None:
+    """Validate /v1/card-testing/* evaluation, BIN throttling, lifting, and Prometheus metrics."""
+    _, model, _ = api_context
+    app = create_app(model=model)
+
+    with TestClient(app) as client:
+        # Trigger BIN sweep + micro-auth storm (3 distinct cards on same BIN)
+        last_body: dict[str, Any] = {}
+        for i in range(3):
+            resp = client.post(
+                "/v1/card-testing/evaluate",
+                json={
+                    "card_hash": f"card-ct-{i}",
+                    "bin_prefix": "424242",
+                    "merchant_id": "m-ct-1",
+                    "ip_address": "203.0.113.20",
+                    "amount": 0.50,
+                    "outcome": "declined_cvv",
+                    "tenant_id": "tenant-ct",
+                },
+            )
+            assert resp.status_code == 200
+            last_body = resp.json()
+
+        assert last_body["risk_level"] == "critical"
+        assert last_body["action"] == "block_and_escalate"
+        assert last_body["throttle_id"] is not None
+        assert last_body["case_id"] is not None
+        aid = last_body["assessment_id"]
+        tid = last_body["throttle_id"]
+
+        # Get & list assessments
+        get_a = client.get(f"/v1/card-testing/assessments/{aid}")
+        assert get_a.status_code == 200
+        assert get_a.json()["assessment_id"] == aid
+
+        list_a = client.get(
+            "/v1/card-testing/assessments?tenant_id=tenant-ct&bin_prefix=424242&risk_level=critical"
+        )
+        assert list_a.status_code == 200
+        assert list_a.json()["total_count"] == 1
+
+        # List & lift throttle
+        list_t = client.get("/v1/card-testing/throttles?status=active")
+        assert list_t.status_code == 200
+        assert list_t.json()["total_count"] == 1
+
+        lifted = client.post(
+            f"/v1/card-testing/throttles/{tid}/lift",
+            json={"note": "Storm mitigated"},
+        )
+        assert lifted.status_code == 200
+        assert lifted.json()["status"] == "lifted"
+
+        # Already lifted -> 400
+        assert client.post(f"/v1/card-testing/throttles/{tid}/lift", json={}).status_code == 400
+
+        # Metrics & Prometheus
+        met = client.get("/v1/card-testing/metrics?tenant_id=tenant-ct")
+        assert met.status_code == 200
+        assert met.json()["status"] == "operational"
+        assert met.json()["total_assessments"] == 3
+        assert met.json()["throttles_by_status"]["lifted"] == 1
+
+        prom = client.get("/metrics")
+        assert prom.status_code == 200
+        assert "fraud_card_testing_evaluations_total" in prom.text
+        assert "fraud_card_testing_signals_total" in prom.text
+        assert "fraud_card_testing_throttles_total" in prom.text
+
+
+def test_card_testing_api_error_branches(api_context: tuple[Path, Any, Path]) -> None:
+    """Validate 404 and 500 error branches on /v1/card-testing/* endpoints."""
+    _, model, _ = api_context
+    app = create_app(model=model)
+
+    with TestClient(app) as client:
+        assert client.get("/v1/card-testing/assessments/missing").status_code == 404
+        assert client.post("/v1/card-testing/throttles/missing/lift", json={}).status_code == 404
+
+        app.state.card_testing_engine = None
+        assert (
+            client.post(
+                "/v1/card-testing/evaluate",
+                json={
+                    "card_hash": "c1",
+                    "bin_prefix": "411111",
+                    "merchant_id": "m1",
+                    "ip_address": "1.2.3.4",
+                    "amount": 1.0,
+                },
+            ).status_code
+            == 500
+        )
+        assert client.get("/v1/card-testing/assessments").status_code == 500
+        assert client.get("/v1/card-testing/assessments/a1").status_code == 500
+        assert client.get("/v1/card-testing/throttles").status_code == 500
+        assert client.post("/v1/card-testing/throttles/t1/lift", json={}).status_code == 500
+        uninit = client.get("/v1/card-testing/metrics")
+        assert uninit.status_code == 200
+        assert uninit.json()["status"] == "uninitialized"
