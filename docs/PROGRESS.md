@@ -7,8 +7,8 @@
 
 ## Task Status
 - [x] Task 1: Define Phase 59 roadmap & initialize `docs/PROGRESS.md`.
-- [ ] Task 2: Create `src/fraud_detection/card_testing.py` domain enums and data models + unit tests in `tests/test_card_testing.py`.
-- [ ] Task 3: Implement `MicroAuthStormAnalyzer`, `BinEnumerationAnalyzer`, and `DeclineBruteForceAnalyzer` + unit tests.
+- [x] Task 2: Create `src/fraud_detection/card_testing.py` domain enums and data models + unit tests in `tests/test_card_testing.py`.
+- [x] Task 3: Implement `MicroAuthStormAnalyzer`, `BinEnumerationAnalyzer`, and `DeclineBruteForceAnalyzer` + unit tests.
 - [ ] Task 4: Implement `CardTestingStore` and `CardTestingDefenseEngine` (scoring, throttling, lifting, `CaseManager` escalation) + unit tests.
 - [ ] Task 5: Register `CARD_TESTING_EVALUATED`, `CARD_TESTING_ATTACK_DETECTED`, `BIN_THROTTLE_APPLIED`, and `BIN_THROTTLE_LIFTED` events in `src/fraud_detection/events.py` and wire `EventBus` into `CardTestingDefenseEngine` + tests.
 - [ ] Task 6: Wire `CardTestingDefenseEngine` into `create_app`, add `/v1/card-testing/*` REST endpoints and Prometheus counters in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
@@ -18,8 +18,8 @@
 ## Acceptance Criteria Status
 | Criterion | Status | Evidence |
 |-----------|--------|----------|
-| AC-1 (Domain Models & Taxonomies) | PENDING | — |
-| AC-2 (Card-Testing & BIN Analyzers) | PENDING | — |
+| AC-1 (Domain Models & Taxonomies) | PASSED | `CardTestingSignalType`, `CardTestingRiskLevel`, `CardTestingAction`, `AuthOutcome`, `ThrottleStatus`, `AuthProbeEvent`, `CardTestingSignal`, `BinThrottleRule`, `CardTestingAssessment` verified in `tests/test_card_testing.py` |
+| AC-2 (Card-Testing & BIN Analyzers) | PASSED | `MicroAuthStormAnalyzer`, `BinEnumerationAnalyzer`, and `DeclineBruteForceAnalyzer` verified across all 6 signal types in `tests/test_card_testing.py` |
 | AC-3 (Store, Throttles & Defense Engine) | PENDING | — |
 | AC-4 (EventBus Streaming) | PENDING | — |
 | AC-5 (REST API & Metrics) | PENDING | — |
