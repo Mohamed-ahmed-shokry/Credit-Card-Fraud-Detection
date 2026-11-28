@@ -433,3 +433,69 @@ class BinEnumerationAnalyzer:
             )
 
         return signals
+
+
+_CREDENTIAL_DECLINES = frozenset(
+    {AuthOutcome.DECLINED_CVV, AuthOutcome.DECLINED_EXPIRY, AuthOutcome.DECLINED_AVS}
+)
+
+
+class DeclineBruteForceAnalyzer:
+    """Detects CVV/expiry/AVS brute-force bursts and abnormal decline-ratio spikes."""
+
+    def __init__(
+        self,
+        *,
+        window_seconds: int = 300,
+        credential_decline_threshold: int = 3,
+        min_attempts_for_ratio: int = 4,
+        decline_ratio_threshold: float = 0.75,
+    ) -> None:
+        self.window_seconds = max(10, int(window_seconds))
+        self.credential_decline_threshold = max(2, int(credential_decline_threshold))
+        self.min_attempts_for_ratio = max(2, int(min_attempts_for_ratio))
+        self.decline_ratio_threshold = _clamp(decline_ratio_threshold, 0.1, 1.0)
+
+    def analyze(
+        self,
+        event: AuthProbeEvent,
+        recent_probes: list[AuthProbeEvent],
+    ) -> list[CardTestingSignal]:
+        window = _probes_in_window(event, recent_probes, self.window_seconds)
+        same_ip = [p for p in [*window, event] if p.ip_address == event.ip_address]
+        signals: list[CardTestingSignal] = []
+
+        cred_declines = sum(1 for p in same_ip if p.outcome in _CREDENTIAL_DECLINES)
+        if (
+            event.outcome in _CREDENTIAL_DECLINES
+            and cred_declines >= self.credential_decline_threshold
+        ):
+            severity = 0.88 if cred_declines >= self.credential_decline_threshold * 2 else 0.72
+            signals.append(
+                CardTestingSignal(
+                    signal_type=CardTestingSignalType.CVV_EXPIRY_BRUTE_FORCE,
+                    severity=severity,
+                    detail=f"Detected {cred_declines} CVV/expiry/AVS declines.",
+                    evidence={"credential_declines": cred_declines, "ip_address": event.ip_address},
+                )
+            )
+
+        if len(same_ip) >= self.min_attempts_for_ratio:
+            declined = sum(1 for p in same_ip if p.outcome != AuthOutcome.APPROVED)
+            ratio = declined / len(same_ip)
+            if ratio >= self.decline_ratio_threshold:
+                severity = 0.8 if ratio >= 0.9 else 0.6
+                signals.append(
+                    CardTestingSignal(
+                        signal_type=CardTestingSignalType.DECLINE_RATIO_SPIKE,
+                        severity=severity,
+                        detail=f"Decline ratio {ratio:.0%} across {len(same_ip)} attempts.",
+                        evidence={
+                            "attempts": len(same_ip),
+                            "declined": declined,
+                            "decline_ratio": round(ratio, 4),
+                        },
+                    )
+                )
+
+        return signals
