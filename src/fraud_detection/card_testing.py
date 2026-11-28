@@ -18,6 +18,9 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from fraud_detection.cases import CaseManager
+from fraud_detection.events import EventBus, EventType, FraudDomainEvent
+
 
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
@@ -673,3 +676,200 @@ class CardTestingStore:
         for item in data.get("throttles", []):
             store.record_throttle(BinThrottleRule.from_dict(item))
         return store
+
+
+class CardTestingDefenseEngine:
+    """Orchestrates card-testing detection, BIN/IP throttling, cases, and EventBus events."""
+
+    def __init__(
+        self,
+        *,
+        store: CardTestingStore | None = None,
+        micro_analyzer: MicroAuthStormAnalyzer | None = None,
+        bin_analyzer: BinEnumerationAnalyzer | None = None,
+        decline_analyzer: DeclineBruteForceAnalyzer | None = None,
+        case_manager: CaseManager | None = None,
+        event_bus: EventBus | None = None,
+        challenge_threshold: float = 0.30,
+        rate_limit_threshold: float = 0.55,
+        block_threshold: float = 0.72,
+        escalate_threshold: float = 0.85,
+        default_throttle_minutes: int = 60,
+    ) -> None:
+        self.store = store or CardTestingStore()
+        self.micro_analyzer = micro_analyzer or MicroAuthStormAnalyzer()
+        self.bin_analyzer = bin_analyzer or BinEnumerationAnalyzer()
+        self.decline_analyzer = decline_analyzer or DeclineBruteForceAnalyzer()
+        self.case_manager = case_manager
+        self.event_bus = event_bus
+        self.challenge_threshold = _clamp(challenge_threshold)
+        self.rate_limit_threshold = _clamp(rate_limit_threshold)
+        self.block_threshold = _clamp(block_threshold)
+        self.escalate_threshold = _clamp(escalate_threshold)
+        self.default_throttle_minutes = max(1, int(default_throttle_minutes))
+        self._lock = threading.RLock()
+
+    def _emit_event(
+        self,
+        event_type: EventType,
+        *,
+        tenant_id: str,
+        payload: dict[str, Any],
+    ) -> None:
+        if self.event_bus is None:
+            return
+        self.event_bus.publish(
+            FraudDomainEvent(
+                event_type=event_type,
+                tenant_id=tenant_id,
+                payload=payload,
+            )
+        )
+
+    def _score_signals(self, signals: list[CardTestingSignal]) -> float:
+        if not signals:
+            return 0.0
+        residual = 1.0
+        for sig in signals:
+            residual *= 1.0 - _clamp(sig.severity)
+        return round(_clamp(1.0 - residual), 4)
+
+    def _route_score(self, score: float) -> tuple[CardTestingRiskLevel, CardTestingAction]:
+        if score >= self.escalate_threshold:
+            return CardTestingRiskLevel.CRITICAL, CardTestingAction.BLOCK_AND_ESCALATE
+        if score >= self.block_threshold:
+            return CardTestingRiskLevel.HIGH, CardTestingAction.BLOCK_IP_OR_BIN
+        if score >= self.rate_limit_threshold:
+            return CardTestingRiskLevel.HIGH, CardTestingAction.RATE_LIMIT_GATEWAY
+        if score >= self.challenge_threshold:
+            return CardTestingRiskLevel.MEDIUM, CardTestingAction.CHALLENGE_CAPTCHA_3DS
+        return CardTestingRiskLevel.LOW, CardTestingAction.ALLOW
+
+    def _escalate_case(
+        self,
+        *,
+        event: AuthProbeEvent,
+        score: float,
+        signals: list[CardTestingSignal],
+    ) -> str | None:
+        if self.case_manager is None:
+            return None
+        created = self.case_manager.create_case(
+            transaction_id=f"card_testing:{event.probe_id}",
+            fraud_score=score,
+            tenant_id=event.tenant_id,
+            metadata={
+                "source": "card_testing_defense_engine",
+                "bin_prefix": event.bin_prefix,
+                "merchant_id": event.merchant_id,
+                "ip_address": event.ip_address,
+                "signals": [CardTestingSignalType(s.signal_type).value for s in signals],
+            },
+        )
+        return created.case_id
+
+    def evaluate_probe(self, event: AuthProbeEvent) -> CardTestingAssessment:
+        """Evaluate an inbound authorization probe for card-testing and BIN enumeration."""
+        with self._lock:
+            existing_throttle = self.store.find_active_throttle(
+                bin_prefix=event.bin_prefix,
+                ip_address=event.ip_address,
+                merchant_id=event.merchant_id,
+                tenant_id=event.tenant_id,
+            )
+            recent = self.store.recent_probes(tenant_id=event.tenant_id)
+            signals = [
+                *self.micro_analyzer.analyze(event, recent),
+                *self.bin_analyzer.analyze(event, recent),
+                *self.decline_analyzer.analyze(event, recent),
+            ]
+            score = self._score_signals(signals)
+            if existing_throttle is not None:
+                score = max(score, 0.90)
+            risk_level, action = self._route_score(score)
+
+            throttle_id: str | None = (
+                existing_throttle.throttle_id if existing_throttle is not None else None
+            )
+            newly_applied_throttle: BinThrottleRule | None = None
+            if existing_throttle is None and action in {
+                CardTestingAction.BLOCK_IP_OR_BIN,
+                CardTestingAction.BLOCK_AND_ESCALATE,
+            }:
+                sig_types = {CardTestingSignalType(s.signal_type) for s in signals}
+                target_type = (
+                    "bin" if CardTestingSignalType.BIN_SEQUENTIAL_SWEEP in sig_types else "ip"
+                )
+                target_val = event.bin_prefix[:6] if target_type == "bin" else event.ip_address
+                rule = BinThrottleRule(
+                    target_type=target_type,
+                    target_value=target_val,
+                    reason=f"Auto-throttled {target_type} ({action.value}, score={score:.2f})",
+                    tenant_id=event.tenant_id,
+                    duration_minutes=self.default_throttle_minutes,
+                )
+                self.store.record_throttle(rule)
+                throttle_id = rule.throttle_id
+                newly_applied_throttle = rule
+
+            case_id: str | None = None
+            if risk_level in {CardTestingRiskLevel.HIGH, CardTestingRiskLevel.CRITICAL}:
+                case_id = self._escalate_case(event=event, score=score, signals=signals)
+
+            assessment = CardTestingAssessment(
+                probe_id=event.probe_id,
+                card_hash=event.card_hash,
+                bin_prefix=event.bin_prefix,
+                merchant_id=event.merchant_id,
+                ip_address=event.ip_address,
+                amount=event.amount,
+                risk_score=score,
+                risk_level=risk_level,
+                action=action,
+                tenant_id=event.tenant_id,
+                signals=signals,
+                throttle_id=throttle_id,
+                case_id=case_id,
+                metadata=dict(event.metadata),
+            )
+            self.store.record_probe(event)
+            self.store.record_assessment(assessment)
+
+        self._emit_event(
+            EventType.CARD_TESTING_EVALUATED,
+            tenant_id=event.tenant_id,
+            payload=assessment.to_dict(),
+        )
+        if risk_level in {CardTestingRiskLevel.HIGH, CardTestingRiskLevel.CRITICAL}:
+            self._emit_event(
+                EventType.CARD_TESTING_ATTACK_DETECTED,
+                tenant_id=event.tenant_id,
+                payload=assessment.to_dict(),
+            )
+        if newly_applied_throttle is not None:
+            self._emit_event(
+                EventType.BIN_THROTTLE_APPLIED,
+                tenant_id=event.tenant_id,
+                payload=newly_applied_throttle.to_dict(),
+            )
+        return assessment
+
+    def lift_throttle(self, throttle_id: str, *, note: str = "") -> BinThrottleRule:
+        """Lift an active BIN/IP/merchant throttle rule."""
+        with self._lock:
+            rule = self.store.get_throttle(throttle_id)
+            if rule is None:
+                raise KeyError(f"Throttle rule '{throttle_id}' not found")
+            if rule.status != ThrottleStatus.ACTIVE:
+                raise ValueError(f"Throttle rule '{throttle_id}' is already {rule.status}")
+            rule.status = ThrottleStatus.LIFTED
+            rule.lifted_at = _utc_now_iso()
+            rule.lift_note = note.strip()
+            self.store.record_throttle(rule)
+
+        self._emit_event(
+            EventType.BIN_THROTTLE_LIFTED,
+            tenant_id=rule.tenant_id,
+            payload=rule.to_dict(),
+        )
+        return rule
