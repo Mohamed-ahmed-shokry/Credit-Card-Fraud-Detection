@@ -1052,6 +1052,28 @@ flowchart LR
 - **API, Metrics & CLI**: FastAPI exposes `POST /v1/automation/correlate-app-scam` and `fraud_automation_bridge_app_scam_correlations_total`; Typer CLI exposes `automation-correlate-app-scam` and surfaces `APP Scam Correlations` in `automation-summary`.
 
 
+## Phase 59 — Real-Time Card-Testing & BIN Enumeration Defense Engine
+
+Phase 59 delivers an in-process, zero-external-dependency Real-Time Card-Testing & BIN Enumeration Defense Engine (`card_testing.py`) that detects automated card-testing storms (sub-dollar micro-authorization probes, `$0` verification abuse, sequential multi-PAN BIN sweeps, CVV/expiry/AVS brute-force bursts, gateway stuffing, and decline-ratio spikes) and applies reversible BIN/IP throttle rules.
+
+```mermaid
+flowchart LR
+    Probe["AuthProbeEvent\n(BIN, Card Hash, IP, Amount, Outcome)"] --> Micro["MicroAuthStormAnalyzer"]
+    Probe --> Bin["BinEnumerationAnalyzer"]
+    Probe --> Dec["DeclineBruteForceAnalyzer"]
+    Micro --> Eng["CardTestingDefenseEngine\n(Noisy-OR Scoring + Auto-Throttles)"]
+    Bin --> Eng
+    Dec --> Eng
+    Eng -->|"BLOCK_IP_OR_BIN /\nBLOCK_AND_ESCALATE"| Thr["BinThrottleRule\n(BIN / IP / Merchant)"]
+    Eng --> Cases["CaseManager"]
+    Eng --> Bus["EventBus\n(CARD_TESTING_* / BIN_THROTTLE_*)"]
+    Eng --> Store["CardTestingStore\n(/v1/card-testing/* & CLI)"]
+```
+
+- **Analyzers (`MicroAuthStormAnalyzer`, `BinEnumerationAnalyzer`, `DeclineBruteForceAnalyzer`)**: Detect `MICRO_AUTH_STORM`, `ZERO_DOLLAR_VERIFICATION_ABUSE`, `BIN_SEQUENTIAL_SWEEP`, `GATEWAY_STUFFING_VELOCITY`, `CVV_EXPIRY_BRUTE_FORCE`, and `DECLINE_RATIO_SPIKE`.
+- **Store, EventBus, API & CLI**: `CardTestingStore` maintains thread-safe probe, assessment, and throttle ledgers with capacity eviction and JSON persistence; `CardTestingDefenseEngine` escalates `HIGH`/`CRITICAL` attacks to `CaseManager` and emits `CARD_TESTING_EVALUATED`, `CARD_TESTING_ATTACK_DETECTED`, `BIN_THROTTLE_APPLIED`, and `BIN_THROTTLE_LIFTED`; FastAPI exposes `/v1/card-testing/*` endpoints and Prometheus counters (`fraud_card_testing_evaluations_total`, `fraud_card_testing_signals_total`, `fraud_card_testing_throttles_total`); Typer CLI exposes `card-testing-evaluate`, `card-testing-throttle-lift`, and `card-testing-summary`.
+
+
 ## Extension guidance
 
 
