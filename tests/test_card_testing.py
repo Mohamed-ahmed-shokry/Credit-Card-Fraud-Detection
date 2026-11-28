@@ -7,12 +7,15 @@ import pytest
 from fraud_detection.card_testing import (
     AuthOutcome,
     AuthProbeEvent,
+    BinEnumerationAnalyzer,
     BinThrottleRule,
     CardTestingAction,
     CardTestingAssessment,
     CardTestingRiskLevel,
     CardTestingSignal,
     CardTestingSignalType,
+    DeclineBruteForceAnalyzer,
+    MicroAuthStormAnalyzer,
     ThrottleStatus,
     _clamp,
     _parse_iso,
@@ -117,3 +120,96 @@ def test_signal_throttle_and_assessment_roundtrip() -> None:
     assert assessment.risk_level is CardTestingRiskLevel.CRITICAL
     assert assessment.action is CardTestingAction.BLOCK_AND_ESCALATE
     assert CardTestingAssessment.from_dict(assessment.to_dict()) == assessment
+
+
+def test_card_testing_analyzers_detect_all_six_signals() -> None:
+    t0 = "2026-11-28T12:00:00+00:00"
+    t1 = "2026-11-28T12:01:00+00:00"
+    stale_t = "2026-11-28T10:00:00+00:00"
+
+    micro_analyzer = MicroAuthStormAnalyzer()
+    bin_analyzer = BinEnumerationAnalyzer()
+    decline_analyzer = DeclineBruteForceAnalyzer()
+
+    # Clean normal transaction
+    normal = AuthProbeEvent(
+        probe_id="p_norm",
+        card_hash="c_norm",
+        bin_prefix="411111",
+        merchant_id="m_clean",
+        ip_address="198.51.100.1",
+        amount=85.0,
+        attempted_at=t1,
+    )
+    stale = AuthProbeEvent(
+        probe_id="p_stale",
+        card_hash="c_stale",
+        bin_prefix="411111",
+        merchant_id="m_clean",
+        ip_address="198.51.100.1",
+        amount=0.5,
+        attempted_at=stale_t,
+    )
+    assert micro_analyzer.analyze(normal, [normal, stale]) == []
+    assert bin_analyzer.analyze(normal, [normal, stale]) == []
+    assert decline_analyzer.analyze(normal, [normal, stale]) == []
+
+    # Zero-dollar abuse (3 zero-dollar probes)
+    zero_history = [
+        AuthProbeEvent(
+            card_hash=f"cz_{i}",
+            bin_prefix="520000",
+            merchant_id="m1",
+            ip_address="203.0.113.5",
+            amount=0.0,
+            attempted_at=t0,
+        )
+        for i in range(2)
+    ]
+    zero_cur = AuthProbeEvent(
+        card_hash="cz_2",
+        bin_prefix="520000",
+        merchant_id="m1",
+        ip_address="203.0.113.5",
+        amount=0.0,
+        attempted_at=t1,
+    )
+    z_sigs = micro_analyzer.analyze(zero_cur, zero_history)
+    assert {s.signal_type for s in z_sigs} == {
+        CardTestingSignalType.ZERO_DOLLAR_VERIFICATION_ABUSE
+    }
+
+    # Micro-auth storm + BIN sweep + Gateway stuffing + CVV brute force + Decline ratio spike
+    storm_history = [
+        AuthProbeEvent(
+            card_hash=f"c_{i}",
+            bin_prefix="424242",
+            merchant_id="m2",
+            ip_address="203.0.113.9",
+            amount=0.50,
+            outcome=AuthOutcome.DECLINED_CVV,
+            attempted_at=t0,
+        )
+        for i in range(3)
+    ]
+    storm_cur = AuthProbeEvent(
+        card_hash="c_3",
+        bin_prefix="424242",
+        merchant_id="m2",
+        ip_address="203.0.113.9",
+        amount=0.50,
+        outcome=AuthOutcome.DECLINED_CVV,
+        attempted_at=t1,
+    )
+    all_sigs = [
+        *micro_analyzer.analyze(storm_cur, storm_history),
+        *bin_analyzer.analyze(storm_cur, storm_history),
+        *decline_analyzer.analyze(storm_cur, storm_history),
+    ]
+    assert {s.signal_type for s in all_sigs} == {
+        CardTestingSignalType.MICRO_AUTH_STORM,
+        CardTestingSignalType.BIN_SEQUENTIAL_SWEEP,
+        CardTestingSignalType.GATEWAY_STUFFING_VELOCITY,
+        CardTestingSignalType.CVV_EXPIRY_BRUTE_FORCE,
+        CardTestingSignalType.DECLINE_RATIO_SPIKE,
+    }
