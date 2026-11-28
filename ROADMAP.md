@@ -3279,9 +3279,9 @@ Connect `AppScamDefenseEngine` (Phase 57) with `MuleDetectionEngine` (Phase 50),
 - Task 6: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`) and verify Completion Gate with 100% Green CI.
 
 
-## Phase 59 — Real-Time Card-Testing & BIN Enumeration Defense Engine (In Progress)
+## Phase 59 — Real-Time Card-Testing & BIN Enumeration Defense Engine (Done)
 
-Status: In Progress.
+Status: Done.
 
 ### Objective
 
@@ -3338,6 +3338,9 @@ Deliver an in-process, zero-dependency **Real-Time Card-Testing & BIN Enumeratio
 - Task 6: Wire `CardTestingDefenseEngine` into `create_app`, add `/v1/card-testing/*` REST endpoints and Prometheus counters in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
 - Task 7: Add `card-testing-evaluate`, `card-testing-throttle-lift`, and `card-testing-summary` CLI commands in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
 - Task 8: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`) and verify Completion Gate with 100% Green CI.
+
+### Micro-Commits
+- `89bcb7a`..`5821c78`: Implemented `card_testing.py` (`CardTestingSignalType`, `CardTestingRiskLevel`, `CardTestingAction`, `AuthOutcome`, `ThrottleStatus`, `AuthProbeEvent`, `CardTestingSignal`, `BinThrottleRule`, `CardTestingAssessment`, `MicroAuthStormAnalyzer`, `BinEnumerationAnalyzer`, `DeclineBruteForceAnalyzer`, `CardTestingStore`, `CardTestingDefenseEngine`), registered `CARD_TESTING_EVALUATED` / `CARD_TESTING_ATTACK_DETECTED` / `BIN_THROTTLE_APPLIED` / `BIN_THROTTLE_LIFTED` events in `events.py`, wired `CardTestingDefenseEngine` into `create_app` with `/v1/card-testing/*` REST endpoints and Prometheus counters in `api.py`, added `card-testing-*` CLI commands in `cli.py`, stabilized default pipeline stage timeout (`1.0s`) for Python 3.12 coverage runners in `pipeline.py`, passed full local CI (`1284 passed`, `97.24%` total branch coverage) and remote GitHub Actions CI (`46190876737`), and documented architecture and usage.
 
 
 ## Contributing to the roadmap
