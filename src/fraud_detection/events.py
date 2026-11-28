@@ -139,6 +139,10 @@ class EventType(StrEnum):
     APP_SCAM_HOLD_PLACED = "fraud.app_scam.hold_placed"
     APP_SCAM_BLOCKED = "fraud.app_scam.blocked"
     APP_SCAM_HOLD_RESOLVED = "fraud.app_scam.hold_resolved"
+    CARD_TESTING_EVALUATED = "fraud.card_testing.evaluated"
+    CARD_TESTING_ATTACK_DETECTED = "fraud.card_testing.attack_detected"
+    BIN_THROTTLE_APPLIED = "fraud.card_testing.bin_throttle_applied"
+    BIN_THROTTLE_LIFTED = "fraud.card_testing.bin_throttle_lifted"
 
 
 class EventDeliveryStatus(StrEnum):
