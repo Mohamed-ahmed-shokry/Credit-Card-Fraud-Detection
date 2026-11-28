@@ -304,3 +304,82 @@ class CardTestingAssessment:
             assessed_at=str(payload.get("assessed_at", _utc_now_iso())),
             metadata=dict(payload.get("metadata", {})),
         )
+
+
+def _probes_in_window(
+    event: AuthProbeEvent,
+    recent_probes: list[AuthProbeEvent],
+    window_seconds: int,
+) -> list[AuthProbeEvent]:
+    now_dt = _parse_iso(event.attempted_at)
+    matched: list[AuthProbeEvent] = []
+    for prev in recent_probes:
+        if prev.probe_id == event.probe_id:
+            continue
+        delta = (now_dt - _parse_iso(prev.attempted_at)).total_seconds()
+        if 0.0 <= delta <= window_seconds:
+            matched.append(prev)
+    return matched
+
+
+class MicroAuthStormAnalyzer:
+    """Detects sub-dollar micro-authorization bursts and $0 verification abuse."""
+
+    def __init__(
+        self,
+        *,
+        window_seconds: int = 300,
+        micro_amount_ceiling: float = 2.0,
+        micro_burst_threshold: int = 3,
+        zero_dollar_threshold: int = 3,
+    ) -> None:
+        self.window_seconds = max(10, int(window_seconds))
+        self.micro_amount_ceiling = max(0.01, float(micro_amount_ceiling))
+        self.micro_burst_threshold = max(2, int(micro_burst_threshold))
+        self.zero_dollar_threshold = max(2, int(zero_dollar_threshold))
+
+    def analyze(
+        self,
+        event: AuthProbeEvent,
+        recent_probes: list[AuthProbeEvent],
+    ) -> list[CardTestingSignal]:
+        window = _probes_in_window(event, recent_probes, self.window_seconds)
+        same_source = [
+            p
+            for p in window
+            if p.ip_address == event.ip_address or p.merchant_id == event.merchant_id
+        ]
+        all_source = [*same_source, event]
+        signals: list[CardTestingSignal] = []
+
+        zero_count = sum(1 for p in all_source if p.amount == 0.0)
+        if event.amount == 0.0 and zero_count >= self.zero_dollar_threshold:
+            severity = 0.85 if zero_count >= self.zero_dollar_threshold * 2 else 0.65
+            signals.append(
+                CardTestingSignal(
+                    signal_type=CardTestingSignalType.ZERO_DOLLAR_VERIFICATION_ABUSE,
+                    severity=severity,
+                    detail=f"Detected {zero_count} zero-dollar verification probes in window.",
+                    evidence={"zero_dollar_count": zero_count, "ip_address": event.ip_address},
+                )
+            )
+
+        micro_count = sum(1 for p in all_source if 0.0 < p.amount <= self.micro_amount_ceiling)
+        if (
+            0.0 < event.amount <= self.micro_amount_ceiling
+            and micro_count >= self.micro_burst_threshold
+        ):
+            severity = 0.85 if micro_count >= self.micro_burst_threshold * 2 else 0.65
+            signals.append(
+                CardTestingSignal(
+                    signal_type=CardTestingSignalType.MICRO_AUTH_STORM,
+                    severity=severity,
+                    detail=(
+                        f"Detected {micro_count} micro-authorization probes "
+                        f"(<= {self.micro_amount_ceiling:.2f}) in window."
+                    ),
+                    evidence={"micro_probe_count": micro_count, "amount": event.amount},
+                )
+            )
+
+        return signals
