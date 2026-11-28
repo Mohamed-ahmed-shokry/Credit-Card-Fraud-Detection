@@ -96,9 +96,14 @@ from fraud_detection.automation_bridge import (
 )
 from fraud_detection.card_testing import (
     AuthOutcome,
+    AuthProbeEvent,
     BinThrottleRule,
+    CardTestingAction,
     CardTestingAssessment,
     CardTestingDefenseEngine,
+    CardTestingRiskLevel,
+    CardTestingSignalType,
+    ThrottleStatus,
 )
 from fraud_detection.cases import (
     CaseAssignmentError,
@@ -10243,6 +10248,209 @@ def create_app(
         engine: AppScamDefenseEngine | None = getattr(request.app.state, "app_scam_engine", None)
         if engine is None:
             return {"status": "uninitialized", "total_assessments": 0, "total_holds": 0}
+        return {**engine.store.summary(tenant_id=tenant_id), "status": "operational"}
+
+    def _record_card_testing_metrics(
+        request: Request,
+        assessment: CardTestingAssessment,
+    ) -> None:
+        eval_c = getattr(request.app.state, "card_testing_evaluations_counter", None)
+        if eval_c is not None:
+            eval_c.labels(
+                tenant_id=assessment.tenant_id,
+                risk_level=CardTestingRiskLevel(assessment.risk_level).value,
+                action=CardTestingAction(assessment.action).value,
+            ).inc()
+        sig_c = getattr(request.app.state, "card_testing_signals_counter", None)
+        if sig_c is not None:
+            for sig in assessment.signals:
+                sig_c.labels(
+                    tenant_id=assessment.tenant_id,
+                    signal_type=CardTestingSignalType(sig.signal_type).value,
+                ).inc()
+        if assessment.throttle_id is not None:
+            thr_c = getattr(request.app.state, "card_testing_throttles_counter", None)
+            if thr_c is not None:
+                thr_c.labels(
+                    tenant_id=assessment.tenant_id,
+                    status=ThrottleStatus.ACTIVE.value,
+                ).inc()
+
+    @application.post(
+        "/v1/card-testing/evaluate",
+        response_model=CardTestingAssessmentResponse,
+        responses={500: {"description": "Card-testing engine not initialized."}},
+        tags=["card_testing"],
+    )
+    async def card_testing_evaluate_endpoint(
+        payload: CardTestingEvaluateRequest,
+        request: Request,
+    ) -> CardTestingAssessmentResponse | JSONResponse:
+        """Evaluate an authorization probe for card-testing and BIN enumeration."""
+        engine: CardTestingDefenseEngine | None = getattr(
+            request.app.state, "card_testing_engine", None
+        )
+        if engine is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Card-testing engine not initialized."},
+            )
+        event = AuthProbeEvent(**payload.model_dump())
+        assessment = engine.evaluate_probe(event)
+        _record_card_testing_metrics(request, assessment)
+        return _card_testing_assessment_to_response(assessment)
+
+    @application.get(
+        "/v1/card-testing/assessments",
+        response_model=CardTestingAssessmentListResponse,
+        responses={500: {"description": "Card-testing engine not initialized."}},
+        tags=["card_testing"],
+    )
+    async def card_testing_list_assessments_endpoint(
+        request: Request,
+        tenant_id: str | None = None,
+        merchant_id: str | None = None,
+        bin_prefix: str | None = None,
+        risk_level: CardTestingRiskLevel | None = None,
+        limit: int = Query(default=100, ge=1, le=1000),
+    ) -> CardTestingAssessmentListResponse | JSONResponse:
+        """List card-testing assessments with optional filters."""
+        engine: CardTestingDefenseEngine | None = getattr(
+            request.app.state, "card_testing_engine", None
+        )
+        if engine is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Card-testing engine not initialized."},
+            )
+        items = engine.store.list_assessments(
+            tenant_id=tenant_id,
+            merchant_id=merchant_id,
+            bin_prefix=bin_prefix,
+            risk_level=risk_level,
+            limit=limit,
+        )
+        return CardTestingAssessmentListResponse(
+            total_count=len(items),
+            assessments=[_card_testing_assessment_to_response(item) for item in items],
+        )
+
+    @application.get(
+        "/v1/card-testing/assessments/{assessment_id}",
+        response_model=CardTestingAssessmentResponse,
+        responses={
+            404: {"description": "Assessment not found."},
+            500: {"description": "Card-testing engine not initialized."},
+        },
+        tags=["card_testing"],
+    )
+    async def card_testing_get_assessment_endpoint(
+        assessment_id: str,
+        request: Request,
+    ) -> CardTestingAssessmentResponse | JSONResponse:
+        """Retrieve a specific card-testing assessment record."""
+        engine: CardTestingDefenseEngine | None = getattr(
+            request.app.state, "card_testing_engine", None
+        )
+        if engine is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Card-testing engine not initialized."},
+            )
+        rec = engine.store.get_assessment(assessment_id)
+        if rec is None:
+            return JSONResponse(
+                status_code=404,
+                content={"detail": f"Card-testing assessment '{assessment_id}' not found."},
+            )
+        return _card_testing_assessment_to_response(rec)
+
+    @application.get(
+        "/v1/card-testing/throttles",
+        response_model=CardTestingThrottleListResponse,
+        responses={500: {"description": "Card-testing engine not initialized."}},
+        tags=["card_testing"],
+    )
+    async def card_testing_list_throttles_endpoint(
+        request: Request,
+        tenant_id: str | None = None,
+        target_type: str | None = None,
+        status: ThrottleStatus | None = None,
+        limit: int = Query(default=100, ge=1, le=1000),
+    ) -> CardTestingThrottleListResponse | JSONResponse:
+        """List BIN/IP/merchant card-testing throttle rules."""
+        engine: CardTestingDefenseEngine | None = getattr(
+            request.app.state, "card_testing_engine", None
+        )
+        if engine is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Card-testing engine not initialized."},
+            )
+        items = engine.store.list_throttles(
+            tenant_id=tenant_id,
+            target_type=target_type,
+            status=status,
+            limit=limit,
+        )
+        return CardTestingThrottleListResponse(
+            total_count=len(items),
+            throttles=[_card_testing_throttle_to_response(item) for item in items],
+        )
+
+    @application.post(
+        "/v1/card-testing/throttles/{throttle_id}/lift",
+        response_model=CardTestingThrottleResponse,
+        responses={
+            400: {"description": "Throttle already lifted."},
+            404: {"description": "Throttle rule not found."},
+            500: {"description": "Card-testing engine not initialized."},
+        },
+        tags=["card_testing"],
+    )
+    async def card_testing_lift_throttle_endpoint(
+        throttle_id: str,
+        payload: CardTestingThrottleLiftRequest,
+        request: Request,
+    ) -> CardTestingThrottleResponse | JSONResponse:
+        """Lift an active BIN/IP/merchant card-testing throttle rule."""
+        engine: CardTestingDefenseEngine | None = getattr(
+            request.app.state, "card_testing_engine", None
+        )
+        if engine is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Card-testing engine not initialized."},
+            )
+        try:
+            rule = engine.lift_throttle(throttle_id, note=payload.note)
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"detail": str(exc)})
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
+        thr_c = getattr(request.app.state, "card_testing_throttles_counter", None)
+        if thr_c is not None:
+            thr_c.labels(
+                tenant_id=rule.tenant_id,
+                status=ThrottleStatus.LIFTED.value,
+            ).inc()
+        return _card_testing_throttle_to_response(rule)
+
+    @application.get(
+        "/v1/card-testing/metrics",
+        response_model=dict[str, Any],
+        tags=["card_testing"],
+    )
+    async def card_testing_metrics_endpoint(
+        request: Request,
+        tenant_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Return operational summary metrics for the card-testing defense engine."""
+        engine: CardTestingDefenseEngine | None = getattr(
+            request.app.state, "card_testing_engine", None
+        )
+        if engine is None:
+            return {"status": "uninitialized", "total_assessments": 0, "total_throttles": 0}
         return {**engine.store.summary(tenant_id=tenant_id), "status": "operational"}
 
     @application.get(
