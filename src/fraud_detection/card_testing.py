@@ -9,9 +9,12 @@ and EventBus.
 
 from __future__ import annotations
 
+import json
+import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -499,3 +502,174 @@ class DeclineBruteForceAnalyzer:
                 )
 
         return signals
+
+
+class CardTestingStore:
+    """Thread-safe ledger of authorization probes, assessments, and BIN/IP throttles."""
+
+    def __init__(self, *, max_records: int = 5000) -> None:
+        self.max_records = max(1, int(max_records))
+        self._lock = threading.RLock()
+        self._probes: list[AuthProbeEvent] = []
+        self._assessments: dict[str, CardTestingAssessment] = {}
+        self._assessment_order: list[str] = []
+        self._throttles: dict[str, BinThrottleRule] = {}
+        self._throttle_order: list[str] = []
+
+    def record_probe(self, event: AuthProbeEvent) -> None:
+        with self._lock:
+            self._probes.append(event)
+            if len(self._probes) > self.max_records:
+                self._probes = self._probes[-self.max_records :]
+
+    def recent_probes(self, *, tenant_id: str | None = None) -> list[AuthProbeEvent]:
+        with self._lock:
+            return [
+                item for item in self._probes if tenant_id is None or item.tenant_id == tenant_id
+            ]
+
+    def record_assessment(self, assessment: CardTestingAssessment) -> None:
+        with self._lock:
+            if assessment.assessment_id not in self._assessments:
+                self._assessment_order.append(assessment.assessment_id)
+            self._assessments[assessment.assessment_id] = assessment
+            while len(self._assessment_order) > self.max_records:
+                evicted = self._assessment_order.pop(0)
+                self._assessments.pop(evicted, None)
+
+    def get_assessment(self, assessment_id: str) -> CardTestingAssessment | None:
+        with self._lock:
+            return self._assessments.get(assessment_id)
+
+    def list_assessments(
+        self,
+        *,
+        tenant_id: str | None = None,
+        merchant_id: str | None = None,
+        bin_prefix: str | None = None,
+        risk_level: CardTestingRiskLevel | str | None = None,
+        limit: int = 100,
+    ) -> list[CardTestingAssessment]:
+        level_filter = (
+            CardTestingRiskLevel(str(risk_level).lower()) if risk_level is not None else None
+        )
+        with self._lock:
+            items = [self._assessments[aid] for aid in reversed(self._assessment_order)]
+        filtered = [
+            item
+            for item in items
+            if (tenant_id is None or item.tenant_id == tenant_id)
+            and (merchant_id is None or item.merchant_id == merchant_id)
+            and (bin_prefix is None or item.bin_prefix.startswith(bin_prefix))
+            and (level_filter is None or item.risk_level == level_filter)
+        ]
+        return filtered[: max(1, int(limit))]
+
+    def record_throttle(self, rule: BinThrottleRule) -> None:
+        with self._lock:
+            if rule.throttle_id not in self._throttles:
+                self._throttle_order.append(rule.throttle_id)
+            self._throttles[rule.throttle_id] = rule
+            while len(self._throttle_order) > self.max_records:
+                evicted = self._throttle_order.pop(0)
+                self._throttles.pop(evicted, None)
+
+    def get_throttle(self, throttle_id: str) -> BinThrottleRule | None:
+        with self._lock:
+            return self._throttles.get(throttle_id)
+
+    def list_throttles(
+        self,
+        *,
+        tenant_id: str | None = None,
+        target_type: str | None = None,
+        status: ThrottleStatus | str | None = None,
+        limit: int = 100,
+    ) -> list[BinThrottleRule]:
+        status_filter = ThrottleStatus(str(status).lower()) if status is not None else None
+        tt_filter = target_type.strip().lower() if target_type is not None else None
+        with self._lock:
+            items = [self._throttles[tid] for tid in reversed(self._throttle_order)]
+        filtered = [
+            item
+            for item in items
+            if (tenant_id is None or item.tenant_id == tenant_id)
+            and (tt_filter is None or item.target_type == tt_filter)
+            and (status_filter is None or item.status == status_filter)
+        ]
+        return filtered[: max(1, int(limit))]
+
+    def find_active_throttle(
+        self,
+        *,
+        bin_prefix: str,
+        ip_address: str,
+        merchant_id: str,
+        tenant_id: str,
+    ) -> BinThrottleRule | None:
+        bin_key = bin_prefix[:6]
+        with self._lock:
+            for tid in reversed(self._throttle_order):
+                rule = self._throttles[tid]
+                if rule.status != ThrottleStatus.ACTIVE or rule.tenant_id != tenant_id:
+                    continue
+                if (
+                    (rule.target_type == "bin" and rule.target_value == bin_key)
+                    or (rule.target_type == "ip" and rule.target_value == ip_address)
+                    or (rule.target_type == "merchant" and rule.target_value == merchant_id)
+                ):
+                    return rule
+        return None
+
+    def summary(self, *, tenant_id: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            assessments = [
+                self._assessments[aid]
+                for aid in self._assessment_order
+                if tenant_id is None or self._assessments[aid].tenant_id == tenant_id
+            ]
+            throttles = [
+                self._throttles[tid]
+                for tid in self._throttle_order
+                if tenant_id is None or self._throttles[tid].tenant_id == tenant_id
+            ]
+        by_level: dict[str, int] = {lvl.value: 0 for lvl in CardTestingRiskLevel}
+        by_action: dict[str, int] = {act.value: 0 for act in CardTestingAction}
+        for item in assessments:
+            by_level[CardTestingRiskLevel(item.risk_level).value] += 1
+            by_action[CardTestingAction(item.action).value] += 1
+        throttles_by_status: dict[str, int] = {st.value: 0 for st in ThrottleStatus}
+        for rule in throttles:
+            throttles_by_status[ThrottleStatus(rule.status).value] += 1
+        return {
+            "total_assessments": len(assessments),
+            "by_risk_level": by_level,
+            "by_action": by_action,
+            "total_throttles": len(throttles),
+            "throttles_by_status": throttles_by_status,
+        }
+
+    def save(self, path: str | Path) -> Path:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            payload = {
+                "max_records": self.max_records,
+                "probes": [p.to_dict() for p in self._probes],
+                "assessments": [self._assessments[aid].to_dict() for aid in self._assessment_order],
+                "throttles": [self._throttles[tid].to_dict() for tid in self._throttle_order],
+            }
+        target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return target
+
+    @classmethod
+    def load(cls, path: str | Path) -> CardTestingStore:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        store = cls(max_records=int(data.get("max_records", 5000)))
+        for item in data.get("probes", []):
+            store.record_probe(AuthProbeEvent.from_dict(item))
+        for item in data.get("assessments", []):
+            store.record_assessment(CardTestingAssessment.from_dict(item))
+        for item in data.get("throttles", []):
+            store.record_throttle(BinThrottleRule.from_dict(item))
+        return store
