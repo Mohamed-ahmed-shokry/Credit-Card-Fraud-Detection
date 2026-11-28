@@ -11,7 +11,7 @@
 - [x] Task 3: Implement `MicroAuthStormAnalyzer`, `BinEnumerationAnalyzer`, and `DeclineBruteForceAnalyzer` + unit tests.
 - [x] Task 4: Implement `CardTestingStore` and `CardTestingDefenseEngine` (scoring, throttling, lifting, `CaseManager` escalation) + unit tests.
 - [x] Task 5: Register `CARD_TESTING_EVALUATED`, `CARD_TESTING_ATTACK_DETECTED`, `BIN_THROTTLE_APPLIED`, and `BIN_THROTTLE_LIFTED` events in `src/fraud_detection/events.py` and wire `EventBus` into `CardTestingDefenseEngine` + tests.
-- [ ] Task 6: Wire `CardTestingDefenseEngine` into `create_app`, add `/v1/card-testing/*` REST endpoints and Prometheus counters in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
+- [x] Task 6: Wire `CardTestingDefenseEngine` into `create_app`, add `/v1/card-testing/*` REST endpoints and Prometheus counters in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
 - [ ] Task 7: Add `card-testing-evaluate`, `card-testing-throttle-lift`, and `card-testing-summary` CLI commands in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
 - [ ] Task 8: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`) and verify Completion Gate with 100% Green CI.
 
@@ -22,7 +22,7 @@
 | AC-2 (Card-Testing & BIN Analyzers) | PASSED | `MicroAuthStormAnalyzer`, `BinEnumerationAnalyzer`, and `DeclineBruteForceAnalyzer` verified across all 6 signal types in `tests/test_card_testing.py` |
 | AC-3 (Store, Throttles & Defense Engine) | PASSED | `CardTestingStore` and `CardTestingDefenseEngine` achieved 98.99% branch coverage (400 stmts) on scoring, BIN/IP throttling, lifting, `CaseManager` escalation, and persistence in `tests/test_card_testing.py` |
 | AC-4 (EventBus Streaming) | PASSED | `CARD_TESTING_EVALUATED`, `CARD_TESTING_ATTACK_DETECTED`, `BIN_THROTTLE_APPLIED`, and `BIN_THROTTLE_LIFTED` registered in `events.py` and verified live in `tests/test_card_testing.py` |
-| AC-5 (REST API & Metrics) | PENDING | — |
+| AC-5 (REST API & Metrics) | PASSED | `/v1/card-testing/*` endpoints and Prometheus counters (`fraud_card_testing_evaluations_total`, `fraud_card_testing_signals_total`, `fraud_card_testing_throttles_total`) verified in `tests/test_api.py` |
 | AC-6 (CLI Workflows) | PENDING | — |
 | AC-7 (All CI-Parity Checks & Remote CI Green) | PENDING | — |
 
