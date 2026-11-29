@@ -70,6 +70,14 @@ from fraud_detection.automation_bridge import (
     BridgeRuleAction,
     CrossEngineAutomationBridge,
 )
+from fraud_detection.card_testing import (
+    AuthOutcome,
+    AuthProbeEvent,
+    CardTestingAction,
+    CardTestingDefenseEngine,
+    CardTestingRiskLevel,
+    CardTestingStore,
+)
 from fraud_detection.cases import (
     CaseDisposition,
     CaseError,
@@ -12218,6 +12226,121 @@ def app_scam_summary(
         typer.echo(f"  Assessments:       {summary_data['total_assessments']}")
         typer.echo(f"  Cooling-Off Holds: {summary_data['total_holds']}")
         typer.echo(f"  Protected Amount:  {summary_data['protected_amount']:.2f}")
+        for level_key, cnt in summary_data["by_risk_level"].items():
+            typer.echo(f"    {level_key:16s}: {cnt}")
+    else:
+        typer.echo(json.dumps(summary_data, indent=2))
+
+
+def _load_card_testing_state(store_file: Path) -> tuple[CardTestingDefenseEngine, CardTestingStore]:
+    if store_file.exists():
+        try:
+            raw = json.loads(store_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            _abort(f"Failed to read card-testing store '{store_file}': {exc}")
+        if not isinstance(raw, dict):
+            _abort(f"Card-testing store '{store_file}' must contain a JSON object.")
+        store = CardTestingStore.load(store_file)
+    else:
+        store = CardTestingStore()
+    return CardTestingDefenseEngine(store=store), store
+
+
+@app.command("card-testing-evaluate")
+def card_testing_evaluate(
+    card_hash: Annotated[str, typer.Option("--card-hash", help="Hashed card identifier.")],
+    bin_prefix: Annotated[str, typer.Option("--bin", help="6-to-8 digit BIN prefix.")],
+    merchant_id: Annotated[str, typer.Option("--merchant", help="Merchant identifier.")],
+    ip_address: Annotated[str, typer.Option("--ip", help="Client IP address.")],
+    amount: Annotated[float, typer.Option("--amount", help="Authorization probe amount.")],
+    outcome: Annotated[
+        AuthOutcome, typer.Option("--outcome", help="Authorization outcome.")
+    ] = AuthOutcome.APPROVED,
+    tenant_id: Annotated[
+        str, typer.Option("--tenant", "-t", help="Tenant identifier.")
+    ] = "default",
+    store_file: Annotated[
+        Path,
+        typer.Option("--store-file", "-s", help="Path to card-testing state JSON file."),
+    ] = Path("card_testing_store.json"),
+    output_format: Annotated[
+        str, typer.Option("--format", "-f", help="Output format (table or json).")
+    ] = "table",
+) -> None:
+    """Evaluate an authorization probe for card-testing and BIN enumeration risk."""
+    engine, store = _load_card_testing_state(store_file)
+    try:
+        event = AuthProbeEvent(
+            card_hash=card_hash,
+            bin_prefix=bin_prefix,
+            merchant_id=merchant_id,
+            ip_address=ip_address,
+            amount=amount,
+            outcome=outcome,
+            tenant_id=tenant_id,
+        )
+    except ValueError as exc:
+        _abort(str(exc))
+    assessment = engine.evaluate_probe(event)
+    store.save(store_file)
+    if output_format.lower() == "table":
+        typer.echo(f"Card-Testing Assessment {assessment.assessment_id}:")
+        typer.echo(f"  Risk Score:  {assessment.risk_score:.4f}")
+        typer.echo(f"  Risk Level:  {CardTestingRiskLevel(assessment.risk_level).value}")
+        typer.echo(f"  Action:      {CardTestingAction(assessment.action).value}")
+        if assessment.throttle_id:
+            typer.echo(f"  Throttle ID: {assessment.throttle_id}")
+    else:
+        typer.echo(json.dumps(assessment.to_dict(), indent=2))
+
+
+@app.command("card-testing-throttle-lift")
+def card_testing_throttle_lift(
+    throttle_id: Annotated[str, typer.Option("--throttle-id", help="Throttle rule identifier.")],
+    note: Annotated[str, typer.Option("--note", help="Audit note for lifting throttle.")] = "",
+    store_file: Annotated[
+        Path,
+        typer.Option("--store-file", "-s", help="Path to card-testing state JSON file."),
+    ] = Path("card_testing_store.json"),
+    output_format: Annotated[
+        str, typer.Option("--format", "-f", help="Output format (table or json).")
+    ] = "table",
+) -> None:
+    """Lift an active BIN/IP/merchant card-testing throttle rule."""
+    engine, store = _load_card_testing_state(store_file)
+    try:
+        rule = engine.lift_throttle(throttle_id, note=note)
+    except (KeyError, ValueError) as exc:
+        _abort(str(exc))
+    store.save(store_file)
+    if output_format.lower() == "table":
+        typer.echo(f"Throttle {rule.throttle_id}: {rule.status}")
+        if rule.lift_note:
+            typer.echo(f"  Note: {rule.lift_note}")
+    else:
+        typer.echo(json.dumps(rule.to_dict(), indent=2))
+
+
+@app.command("card-testing-summary")
+def card_testing_summary(
+    tenant_id: Annotated[
+        str | None, typer.Option("--tenant", "-t", help="Optional tenant filter.")
+    ] = None,
+    store_file: Annotated[
+        Path,
+        typer.Option("--store-file", "-s", help="Path to card-testing state JSON file."),
+    ] = Path("card_testing_store.json"),
+    output_format: Annotated[
+        str, typer.Option("--format", "-f", help="Output format (table or json).")
+    ] = "table",
+) -> None:
+    """Display summary metrics of card-testing evaluations and BIN/IP throttles."""
+    _, store = _load_card_testing_state(store_file)
+    summary_data = store.summary(tenant_id=tenant_id)
+    if output_format.lower() == "table":
+        typer.echo("Card-Testing Defense Summary:")
+        typer.echo(f"  Assessments: {summary_data['total_assessments']}")
+        typer.echo(f"  Throttles:   {summary_data['total_throttles']}")
         for level_key, cnt in summary_data["by_risk_level"].items():
             typer.echo(f"    {level_key:16s}: {cnt}")
     else:

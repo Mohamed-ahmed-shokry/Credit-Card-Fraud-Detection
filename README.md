@@ -2373,6 +2373,35 @@ FastAPI & EventBus APP Scam ↔ Mule Correlation additions:
 - `POST /v1/automation/policy`: Supports `auto_forward_app_scam_signals` and `auto_correlate_mule_beneficiaries` toggles.
 - Prometheus metric: `fraud_automation_bridge_app_scam_correlations_total`.
 
+### Real-Time Card-Testing & BIN Enumeration Defense (Phase 59)
+
+```bash
+# Evaluate an authorization probe for micro-auth storms, BIN sweeps, and CVV brute-force
+fraud-detect card-testing-evaluate \
+  --card-hash card_abc \
+  --bin 424242 \
+  --merchant m_shop_1 \
+  --ip 203.0.113.40 \
+  --amount 0.50 \
+  --outcome declined_cvv \
+  --format json
+
+# Lift an active BIN/IP throttle rule or view summary metrics
+fraud-detect card-testing-throttle-lift \
+  --throttle-id thr_1234567890ab \
+  --note "Card-testing storm subsided"
+fraud-detect card-testing-summary --format table
+```
+
+FastAPI Card-Testing Defense REST endpoints:
+- `POST /v1/card-testing/evaluate`: Evaluate an inbound authorization probe for micro-auth storms, `$0` verification abuse, BIN sweeps, gateway stuffing, and CVV/expiry brute-force.
+- `GET /v1/card-testing/assessments`: List card-testing assessments with optional tenant, merchant, BIN prefix, and risk-level filters.
+- `GET /v1/card-testing/assessments/{assessment_id}`: Retrieve a specific card-testing assessment record.
+- `GET /v1/card-testing/throttles`: List active or lifted BIN/IP/merchant throttle rules.
+- `POST /v1/card-testing/throttles/{throttle_id}/lift`: Lift an active throttle rule with an audit note.
+- `GET /v1/card-testing/metrics`: Inspect operational card-testing counts and throttle statuses.
+- Prometheus metrics: `fraud_card_testing_evaluations_total`, `fraud_card_testing_signals_total`, `fraud_card_testing_throttles_total`.
+
 ## Reference label-delay analysis
 
 

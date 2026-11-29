@@ -3279,6 +3279,70 @@ Connect `AppScamDefenseEngine` (Phase 57) with `MuleDetectionEngine` (Phase 50),
 - Task 6: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`) and verify Completion Gate with 100% Green CI.
 
 
+## Phase 59 — Real-Time Card-Testing & BIN Enumeration Defense Engine (Done)
+
+Status: Done.
+
+### Objective
+
+Deliver an in-process, zero-dependency **Real-Time Card-Testing & BIN Enumeration Defense Engine** (`src/fraud_detection/card_testing.py`) that detects automated card-testing storms (sub-dollar micro-authorization probes, `$0` verification abuse, sequential PAN/BIN sweeps, CVV/expiry/AVS brute-force bursts, gateway stuffing, and decline-ratio spikes), applies reversible BIN/IP throttle rules, escalates high-severity attacks to `CaseManager`, streams lifecycle events to `EventBus`, and exposes full REST API (`/v1/card-testing/*`), Prometheus metrics, and CLI (`card-testing-*`) workflows.
+
+### Scope
+
+1. **Domain Models & Taxonomies (`src/fraud_detection/card_testing.py`)**:
+   - `CardTestingSignalType`, `CardTestingRiskLevel`, `CardTestingAction`, `AuthOutcome`, `ThrottleStatus`.
+   - `AuthProbeEvent`, `CardTestingSignal`, `BinThrottleRule`, `CardTestingAssessment` with strict validation and JSON serialization/deserialization.
+2. **Specialized Card-Testing & BIN Enumeration Analyzers**:
+   - `MicroAuthStormAnalyzer`: detects sub-dollar/micro-amount probe bursts and `$0` card-on-file verification abuse per IP/merchant.
+   - `BinEnumerationAnalyzer`: detects multi-PAN BIN sweeps sharing the same 6-digit BIN prefix and rapid multi-card gateway stuffing velocity.
+   - `DeclineBruteForceAnalyzer`: detects repeated CVV/expiry/AVS mismatch brute-force attempts and high decline-ratio spikes.
+3. **Store & Defense Engine (`CardTestingStore`, `CardTestingDefenseEngine`)**:
+   - Thread-safe probe, assessment, and throttle ledger with capacity eviction, active throttle checks, `lift_throttle`, summary metrics, and JSON persistence.
+   - Calibrated Noisy-OR scoring (`0.0`–`1.0`), deterministic action routing (`ALLOW`, `CHALLENGE_CAPTCHA_3DS`, `RATE_LIMIT_GATEWAY`, `BLOCK_IP_OR_BIN`, `BLOCK_AND_ESCALATE`), automatic BIN/IP throttling, `CaseManager` escalation, and `EventBus` streaming (`CARD_TESTING_EVALUATED`, `CARD_TESTING_ATTACK_DETECTED`, `BIN_THROTTLE_APPLIED`, `BIN_THROTTLE_LIFTED`).
+4. **REST API (`/v1/card-testing/*`) & Prometheus Metrics (`api.py`)**:
+   - `POST /v1/card-testing/evaluate`, `GET /v1/card-testing/assessments`, `GET /v1/card-testing/assessments/{assessment_id}`, `GET /v1/card-testing/throttles`, `POST /v1/card-testing/throttles/{throttle_id}/lift`, `GET /v1/card-testing/metrics`.
+   - Prometheus counters: `fraud_card_testing_evaluations_total`, `fraud_card_testing_signals_total`, `fraud_card_testing_throttles_total`.
+5. **CLI Workflows (`cli.py`)**:
+   - `card-testing-evaluate`, `card-testing-throttle-lift`, `card-testing-summary` with table/JSON formatting and store persistence.
+6. **Documentation**:
+   - `ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`.
+
+### Acceptance Criteria
+
+1. **AC-1 (Domain Models & Taxonomies)**: `CardTestingSignalType`, `CardTestingRiskLevel`, `CardTestingAction`, `AuthOutcome`, `ThrottleStatus`, `AuthProbeEvent`, `CardTestingSignal`, `BinThrottleRule`, and `CardTestingAssessment` serialize/deserialize cleanly with unit tests.
+2. **AC-2 (Card-Testing & BIN Analyzers)**: `MicroAuthStormAnalyzer`, `BinEnumerationAnalyzer`, and `DeclineBruteForceAnalyzer` accurately detect all 6 card-testing signal types.
+3. **AC-3 (Store, Throttles & Defense Engine)**: `CardTestingStore` and `CardTestingDefenseEngine` enforce capacity eviction, JSON persistence, calibrated scoring, automatic BIN/IP throttling, throttle lifting, and `CaseManager` escalation.
+4. **AC-4 (EventBus Streaming)**: Lifecycle transitions emit `CARD_TESTING_EVALUATED`, `CARD_TESTING_ATTACK_DETECTED`, `BIN_THROTTLE_APPLIED`, and `BIN_THROTTLE_LIFTED` registered in `events.py`.
+5. **AC-5 (REST API & Metrics)**: `/v1/card-testing/*` endpoints and Prometheus metrics work end to end and are verified in `tests/test_api.py`.
+6. **AC-6 (CLI Workflows)**: `card-testing-evaluate`, `card-testing-throttle-lift`, and `card-testing-summary` work end to end and are verified in `tests/test_cli.py` and real CLI execution.
+7. **AC-7 (All CI-Parity Checks & Remote CI Green)**: All local CI-parity checks (`ruff format --check src tests`, `ruff check src tests`, `mypy src`, `pip_audit --skip-editable`, `pytest --cov=fraud_detection --cov-report=term-missing`, `python -m build`, `twine check dist/*`) and remote CI workflow runs pass 100%.
+
+### Validation & CI Plan
+
+- Focused unit tests: `python -m pytest tests/test_card_testing.py -v`
+- API & CLI integration tests: `python -m pytest tests/test_api.py tests/test_cli.py -k "card_testing"`
+- Full local CI parity: `ruff format --check src tests`, `ruff check src tests`, `mypy src`, `pip_audit --skip-editable`, `pytest --cov=fraud_detection --cov-report=term-missing`, `python -m build`, `twine check dist/*`
+- Remote CI: GitHub Actions `CI` workflow on `phase/card-testing-bin-defense` PR.
+
+### Exclusions
+
+- External WAF/CDN BGP IP blackholing and live Visa/Mastercard scheme BIN-blocking feeds (out of scope for in-process zero-dependency reference engine).
+
+### Micro-Task Breakdown
+
+- Task 1: Define Phase 59 roadmap & initialize `docs/PROGRESS.md`.
+- Task 2: Create `src/fraud_detection/card_testing.py` domain enums and data models + unit tests in `tests/test_card_testing.py`.
+- Task 3: Implement `MicroAuthStormAnalyzer`, `BinEnumerationAnalyzer`, and `DeclineBruteForceAnalyzer` + unit tests.
+- Task 4: Implement `CardTestingStore` and `CardTestingDefenseEngine` (scoring, throttling, lifting, `CaseManager` escalation) + unit tests.
+- Task 5: Register `CARD_TESTING_EVALUATED`, `CARD_TESTING_ATTACK_DETECTED`, `BIN_THROTTLE_APPLIED`, and `BIN_THROTTLE_LIFTED` events in `src/fraud_detection/events.py` and wire `EventBus` into `CardTestingDefenseEngine` + tests.
+- Task 6: Wire `CardTestingDefenseEngine` into `create_app`, add `/v1/card-testing/*` REST endpoints and Prometheus counters in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
+- Task 7: Add `card-testing-evaluate`, `card-testing-throttle-lift`, and `card-testing-summary` CLI commands in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
+- Task 8: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`) and verify Completion Gate with 100% Green CI.
+
+### Micro-Commits
+- `89bcb7a`..`5821c78`: Implemented `card_testing.py` (`CardTestingSignalType`, `CardTestingRiskLevel`, `CardTestingAction`, `AuthOutcome`, `ThrottleStatus`, `AuthProbeEvent`, `CardTestingSignal`, `BinThrottleRule`, `CardTestingAssessment`, `MicroAuthStormAnalyzer`, `BinEnumerationAnalyzer`, `DeclineBruteForceAnalyzer`, `CardTestingStore`, `CardTestingDefenseEngine`), registered `CARD_TESTING_EVALUATED` / `CARD_TESTING_ATTACK_DETECTED` / `BIN_THROTTLE_APPLIED` / `BIN_THROTTLE_LIFTED` events in `events.py`, wired `CardTestingDefenseEngine` into `create_app` with `/v1/card-testing/*` REST endpoints and Prometheus counters in `api.py`, added `card-testing-*` CLI commands in `cli.py`, stabilized default pipeline stage timeout (`1.0s`) for Python 3.12 coverage runners in `pipeline.py`, passed full local CI (`1284 passed`, `97.24%` total branch coverage) and remote GitHub Actions CI (`46190876737`), and documented architecture and usage.
+
+
 ## Contributing to the roadmap
 
 Open an issue or a pull request that references the relevant phase item.

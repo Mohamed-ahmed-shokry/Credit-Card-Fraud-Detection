@@ -11617,3 +11617,131 @@ def test_automation_correlate_app_scam_cli(tmp_path: Path) -> None:
         ],
     )
     assert bad_amt.exit_code == 2
+
+
+def test_card_testing_cli_workflows(tmp_path: Path) -> None:
+    """Validate card-testing-evaluate, card-testing-throttle-lift, and card-testing-summary."""
+    store_file = tmp_path / "card_testing_cli.json"
+
+    for i in range(2):
+        res = runner.invoke(
+            app,
+            [
+                "card-testing-evaluate",
+                "--card-hash",
+                f"c_cli_{i}",
+                "--bin",
+                "424242",
+                "--merchant",
+                "m_cli",
+                "--ip",
+                "203.0.113.30",
+                "--amount",
+                "0.5",
+                "--outcome",
+                "declined_cvv",
+                "-s",
+                str(store_file),
+                "-f",
+                "table",
+            ],
+        )
+        assert res.exit_code == 0, res.stdout
+
+    # 3rd probe triggers BIN sweep + auto throttle
+    ev_json = runner.invoke(
+        app,
+        [
+            "card-testing-evaluate",
+            "--card-hash",
+            "c_cli_2",
+            "--bin",
+            "424242",
+            "--merchant",
+            "m_cli",
+            "--ip",
+            "203.0.113.30",
+            "--amount",
+            "0.5",
+            "--outcome",
+            "declined_cvv",
+            "-s",
+            str(store_file),
+            "-f",
+            "json",
+        ],
+    )
+    assert ev_json.exit_code == 0, ev_json.stdout
+    throttle_id = json.loads(ev_json.stdout)["throttle_id"]
+    assert throttle_id is not None
+
+    lift_tbl = runner.invoke(
+        app,
+        [
+            "card-testing-throttle-lift",
+            "--throttle-id",
+            throttle_id,
+            "--note",
+            "Resolved",
+            "-s",
+            str(store_file),
+            "-f",
+            "table",
+        ],
+    )
+    assert lift_tbl.exit_code == 0, lift_tbl.stdout
+    assert "lifted" in lift_tbl.stdout
+
+    sum_tbl = runner.invoke(app, ["card-testing-summary", "-s", str(store_file), "-f", "table"])
+    assert sum_tbl.exit_code == 0
+    assert "Card-Testing Defense Summary:" in sum_tbl.stdout
+
+    sum_json = runner.invoke(app, ["card-testing-summary", "-s", str(store_file), "-f", "json"])
+    assert sum_json.exit_code == 0
+    assert json.loads(sum_json.stdout)["total_assessments"] == 3
+
+
+def test_card_testing_cli_error_branches(tmp_path: Path) -> None:
+    """Validate error handling in card-testing-* CLI commands."""
+    store_file = tmp_path / "ct_err.json"
+    assert (
+        runner.invoke(
+            app,
+            [
+                "card-testing-evaluate",
+                "--card-hash",
+                "c1",
+                "--bin",
+                "411111",
+                "--merchant",
+                "m1",
+                "--ip",
+                "1.2.3.4",
+                "--amount",
+                "-5",
+                "-s",
+                str(store_file),
+            ],
+        ).exit_code
+        == 2
+    )
+    assert (
+        runner.invoke(
+            app,
+            [
+                "card-testing-throttle-lift",
+                "--throttle-id",
+                "missing",
+                "-s",
+                str(store_file),
+            ],
+        ).exit_code
+        == 2
+    )
+    bad_store = tmp_path / "bad_ct.json"
+    bad_store.write_text("{invalid", encoding="utf-8")
+    assert runner.invoke(app, ["card-testing-summary", "-s", str(bad_store)]).exit_code == 2
+
+    nondict = tmp_path / "nondict_ct.json"
+    nondict.write_text("[]", encoding="utf-8")
+    assert runner.invoke(app, ["card-testing-summary", "-s", str(nondict)]).exit_code == 2
