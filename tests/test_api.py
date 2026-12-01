@@ -7837,10 +7837,13 @@ def test_card_testing_api_end_to_end_and_metrics(api_context: tuple[Path, Any, P
         assert list_a.status_code == 200
         assert list_a.json()["total_count"] == 1
 
-        # List & lift throttle
-        list_t = client.get("/v1/card-testing/throttles?status=active")
+        # List & lift throttle (BIN throttle + bridge-applied merchant gateway throttle)
+        list_t = client.get("/v1/card-testing/throttles?status=active&target_type=bin")
         assert list_t.status_code == 200
         assert list_t.json()["total_count"] == 1
+        list_m = client.get("/v1/card-testing/throttles?status=active&target_type=merchant")
+        assert list_m.status_code == 200
+        assert list_m.json()["total_count"] == 1
 
         lifted = client.post(
             f"/v1/card-testing/throttles/{tid}/lift",
