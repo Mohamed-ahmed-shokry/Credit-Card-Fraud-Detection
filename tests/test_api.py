@@ -7896,3 +7896,71 @@ def test_card_testing_api_error_branches(api_context: tuple[Path, Any, Path]) ->
         uninit = client.get("/v1/card-testing/metrics")
         assert uninit.status_code == 200
         assert uninit.json()["status"] == "uninitialized"
+
+
+def test_automation_bridge_card_testing_merchant_correlation_api(
+    api_context: tuple[Path, Any, Path],
+) -> None:
+    """Validate /v1/automation/correlate-card-testing, live cascade, and Prometheus metric."""
+    _, model, _ = api_context
+    app = create_app(model=model)
+
+    with TestClient(app) as client:
+        # 1. Manual correlation via POST /v1/automation/correlate-card-testing
+        corr = client.post(
+            "/v1/automation/correlate-card-testing",
+            json={
+                "merchant_id": "merch-ct-api-1",
+                "bin_prefix": "424242",
+                "ip_address": "203.0.113.90",
+                "risk_score": 0.92,
+                "tenant_id": "tenant-ctb",
+            },
+        )
+        assert corr.status_code == 200
+        body = corr.json()
+        assert body["action"] == "correlate_card_testing_merchant"
+        assert body["status"] == "executed"
+        assert body["soar_execution_id"] is not None
+        assert body["metadata"]["merchant_throttle_id"] is not None
+        assert "card_testing_to_merchant_bust_out" in body["metadata"]["patterns_detected"]
+
+        # 2. Live card-testing storm via /v1/card-testing/evaluate auto-correlates via EventBus
+        for i in range(3):
+            resp = client.post(
+                "/v1/card-testing/evaluate",
+                json={
+                    "card_hash": f"card-auto-ct-{i}",
+                    "bin_prefix": "510510",
+                    "merchant_id": "merch-ct-api-2",
+                    "ip_address": "203.0.113.91",
+                    "amount": 0.50,
+                    "outcome": "declined_cvv",
+                    "tenant_id": "tenant-ctb",
+                },
+            )
+            assert resp.status_code == 200
+
+        disps = client.get(
+            "/v1/automation/dispatches?entity_id=merch-ct-api-2"
+            "&action=correlate_card_testing_merchant"
+        )
+        assert disps.status_code == 200
+        assert disps.json()["total_count"] == 1
+
+        # 3. Summary & Prometheus metric
+        st = client.get("/v1/automation/status")
+        assert st.status_code == 200
+        assert st.json()["card_testing_correlations_count"] == 2
+
+        prom = client.get("/metrics")
+        assert prom.status_code == 200
+        assert "fraud_automation_bridge_card_testing_correlations_total" in prom.text
+
+        # 4. 500 error branch when automation_bridge is uninitialized
+        app.state.automation_bridge = None
+        err = client.post(
+            "/v1/automation/correlate-card-testing",
+            json={"merchant_id": "m1"},
+        )
+        assert err.status_code == 500
