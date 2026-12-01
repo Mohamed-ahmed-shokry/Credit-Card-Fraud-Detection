@@ -11745,3 +11745,68 @@ def test_card_testing_cli_error_branches(tmp_path: Path) -> None:
     nondict = tmp_path / "nondict_ct.json"
     nondict.write_text("[]", encoding="utf-8")
     assert runner.invoke(app, ["card-testing-summary", "-s", str(nondict)]).exit_code == 2
+
+
+def test_automation_correlate_card_testing_cli(tmp_path: Path) -> None:
+    """Validate automation-correlate-card-testing CLI command and summary counter."""
+    store_file = tmp_path / "auto_ct.json"
+
+    tbl = runner.invoke(
+        app,
+        [
+            "automation-correlate-card-testing",
+            "--merchant",
+            "merch-cli-1",
+            "--bin",
+            "424242",
+            "--ip",
+            "203.0.113.70",
+            "--score",
+            "0.92",
+            "-s",
+            str(store_file),
+            "-f",
+            "table",
+        ],
+    )
+    assert tbl.exit_code == 0, tbl.stdout
+    assert "correlate_card_testing_merchant" in tbl.stdout
+    assert "card_testing_to_merchant_bust_out" in tbl.stdout
+
+    js = runner.invoke(
+        app,
+        [
+            "automation-correlate-card-testing",
+            "--merchant",
+            "merch-cli-2",
+            "--bin",
+            "510510",
+            "-s",
+            str(store_file),
+            "-f",
+            "json",
+        ],
+    )
+    assert js.exit_code == 0, js.stdout
+    data = json.loads(js.stdout)
+    assert data["status"] == "executed"
+    assert data["soar_execution_id"] is not None
+    assert data["metadata"]["merchant_throttle_id"] is not None
+
+    sum_tbl = runner.invoke(app, ["automation-summary", "-s", str(store_file), "-f", "table"])
+    assert sum_tbl.exit_code == 0
+    assert "Card-Testing Corr.:" in sum_tbl.stdout
+
+    bad_score = runner.invoke(
+        app,
+        [
+            "automation-correlate-card-testing",
+            "--merchant",
+            "m1",
+            "--score",
+            "1.5",
+            "-s",
+            str(store_file),
+        ],
+    )
+    assert bad_score.exit_code == 2
