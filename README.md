@@ -2402,6 +2402,26 @@ FastAPI Card-Testing Defense REST endpoints:
 - `GET /v1/card-testing/metrics`: Inspect operational card-testing counts and throttle statuses.
 - Prometheus metrics: `fraud_card_testing_evaluations_total`, `fraud_card_testing_signals_total`, `fraud_card_testing_throttles_total`.
 
+### Card-Testing ↔ Merchant Gateway Correlation (Phase 60)
+
+```bash
+# Correlate a card-testing storm with merchant gateway throttling, Orchestrator, and SOAR
+fraud-detect automation-correlate-card-testing \
+  --merchant m_shop_1 \
+  --bin 424242 \
+  --ip 203.0.113.88 \
+  --score 0.92 \
+  --format table
+
+# View bridge summary including Card-Testing correlations
+fraud-detect automation-summary --format table
+```
+
+FastAPI & EventBus Card-Testing ↔ Merchant Correlation additions:
+- `POST /v1/automation/correlate-card-testing`: Correlate a card-testing attack with merchant gateway throttle protection, `UnifiedRiskOrchestrator` (`CARD_TESTING_TO_MERCHANT_BUST_OUT`), and `SoarEngine`.
+- `POST /v1/automation/policy`: Supports `auto_forward_card_testing_signals` and `auto_protect_merchant_gateways` toggles.
+- Prometheus metric: `fraud_automation_bridge_card_testing_correlations_total`.
+
 ## Reference label-delay analysis
 
 

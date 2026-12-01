@@ -45,6 +45,7 @@ class RiskDomain(StrEnum):
     MULE = "mule"
     FIRST_PARTY = "first_party"
     APP_SCAM = "app_scam"
+    CARD_TESTING = "card_testing"
     TRANSACTION = "transaction"
     CUSTOM = "custom"
 
@@ -75,6 +76,7 @@ class CrossSignalPattern(StrEnum):
     SYNTHETIC_TO_AML_LAYERING = "synthetic_to_aml_layering"
     SYNTHETIC_BUST_OUT = "synthetic_bust_out"
     APP_SCAM_TO_MULE_BENEFICIARY = "app_scam_to_mule_beneficiary"
+    CARD_TESTING_TO_MERCHANT_BUST_OUT = "card_testing_to_merchant_bust_out"
     MULTI_VECTOR_SYNDICATE = "multi_vector_syndicate"
     ESCALATED_REPEAT_OFFENDER = "escalated_repeat_offender"
 
@@ -86,6 +88,7 @@ DEFAULT_DOMAIN_WEIGHTS: dict[str, float] = {
     RiskDomain.MULE.value: 1.15,
     RiskDomain.FIRST_PARTY.value: 0.95,
     RiskDomain.APP_SCAM.value: 1.15,
+    RiskDomain.CARD_TESTING.value: 1.15,
     RiskDomain.TRANSACTION.value: 1.00,
     RiskDomain.CUSTOM.value: 0.90,
 }
@@ -309,6 +312,8 @@ class CrossSignalAnalyzer:
         mule = domain_scores.get(RiskDomain.MULE.value, 0.0)
         first_party = domain_scores.get(RiskDomain.FIRST_PARTY.value, 0.0)
         app_scam = domain_scores.get(RiskDomain.APP_SCAM.value, 0.0)
+        card_testing = domain_scores.get(RiskDomain.CARD_TESTING.value, 0.0)
+        transaction = domain_scores.get(RiskDomain.TRANSACTION.value, 0.0)
 
         if ato >= thr and mule >= thr:
             patterns.append(CrossSignalPattern.ATO_TO_MULE_EXFILTRATION)
@@ -331,6 +336,12 @@ class CrossSignalAnalyzer:
             rationale.append(
                 f"APP scam ({app_scam:.2f}) + Mule/AML ({max(mule, aml):.2f}) "
                 "indicates social engineering payout into mule beneficiary"
+            )
+        if card_testing >= thr and (transaction >= thr or aml >= thr or first_party >= thr):
+            patterns.append(CrossSignalPattern.CARD_TESTING_TO_MERCHANT_BUST_OUT)
+            rationale.append(
+                f"Card testing ({card_testing:.2f}) + gateway/merchant risk "
+                f"({max(transaction, aml, first_party):.2f}) indicates merchant bust-out"
             )
 
         elevated_domains = [d for d, s in domain_scores.items() if s >= thr]

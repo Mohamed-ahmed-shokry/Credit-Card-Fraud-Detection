@@ -3343,6 +3343,65 @@ Deliver an in-process, zero-dependency **Real-Time Card-Testing & BIN Enumeratio
 - `89bcb7a`..`5821c78`: Implemented `card_testing.py` (`CardTestingSignalType`, `CardTestingRiskLevel`, `CardTestingAction`, `AuthOutcome`, `ThrottleStatus`, `AuthProbeEvent`, `CardTestingSignal`, `BinThrottleRule`, `CardTestingAssessment`, `MicroAuthStormAnalyzer`, `BinEnumerationAnalyzer`, `DeclineBruteForceAnalyzer`, `CardTestingStore`, `CardTestingDefenseEngine`), registered `CARD_TESTING_EVALUATED` / `CARD_TESTING_ATTACK_DETECTED` / `BIN_THROTTLE_APPLIED` / `BIN_THROTTLE_LIFTED` events in `events.py`, wired `CardTestingDefenseEngine` into `create_app` with `/v1/card-testing/*` REST endpoints and Prometheus counters in `api.py`, added `card-testing-*` CLI commands in `cli.py`, stabilized default pipeline stage timeout (`1.0s`) for Python 3.12 coverage runners in `pipeline.py`, passed full local CI (`1284 passed`, `97.24%` total branch coverage) and remote GitHub Actions CI (`46190876737`), and documented architecture and usage.
 
 
+## Phase 60 — Card-Testing ↔ Merchant Bust-Out Correlation & Cross-Engine Automation Bridge Integration (Done)
+
+Status: Done.
+
+### Objective
+
+Connect `CardTestingDefenseEngine` (Phase 59) with `UnifiedRiskOrchestrator` (Phase 53), `SoarEngine` (Phase 54), and `CrossEngineAutomationBridge` (Phase 56) so automated BIN/IP card-testing storms automatically feed `CARD_TESTING` domain signals into `UnifiedRiskOrchestrator`, detect the compound `CARD_TESTING_TO_MERCHANT_BUST_OUT` cross-signal pattern, apply merchant-level gateway throttle protection, and trigger cooldown-guarded reversible SOAR containment.
+
+### Scope
+
+1. **UnifiedRiskOrchestrator Extension (`src/fraud_detection/risk_orchestrator.py`)**:
+   - Add `RiskDomain.CARD_TESTING = "card_testing"` with default weight `1.15`.
+   - Add `CrossSignalPattern.CARD_TESTING_TO_MERCHANT_BUST_OUT = "card_testing_to_merchant_bust_out"` detected in `CrossSignalAnalyzer` when `CARD_TESTING` co-occurs with elevated `TRANSACTION`, `AML`, or `FIRST_PARTY` risk.
+2. **Cross-Engine Automation Bridge Extension (`src/fraud_detection/automation_bridge.py`)**:
+   - Add `BridgeRuleAction.CORRELATE_CARD_TESTING_MERCHANT` and additive policy flags `BridgePolicy.auto_forward_card_testing_signals` and `BridgePolicy.auto_protect_merchant_gateways`.
+   - Subscribe `CrossEngineAutomationBridge` to `CARD_TESTING_ATTACK_DETECTED` and `BIN_THROTTLE_APPLIED` with zero-recursion and cooldown guards.
+   - Add `correlate_card_testing_incident(...)` method that ingests `CARD_TESTING` signals into `UnifiedRiskOrchestrator`, applies merchant gateway throttle protection via `CardTestingDefenseEngine` (when attached), triggers SOAR containment, and tracks `card_testing_correlations_count` in `AutomationBridgeStore.summary()`.
+3. **REST API & Prometheus Metrics (`src/fraud_detection/api.py`)**:
+   - Wire `card_testing_engine` into `CrossEngineAutomationBridge` inside `create_app`.
+   - Extend `AutomationPolicyRequest` with optional `auto_forward_card_testing_signals` and `auto_protect_merchant_gateways`.
+   - Add `POST /v1/automation/correlate-card-testing` endpoint and `fraud_automation_bridge_card_testing_correlations_total` Prometheus counter.
+4. **CLI Workflows (`src/fraud_detection/cli.py`)**:
+   - Add `automation-correlate-card-testing` CLI command (table & JSON output, store persistence) and display `Card-Testing Corr.` in `automation-summary`.
+5. **Documentation**:
+   - `ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`.
+
+### Acceptance Criteria
+
+1. **AC-1 (Orchestrator `CARD_TESTING` Domain & Cross-Signal Pattern)**: `RiskDomain.CARD_TESTING` and `CrossSignalPattern.CARD_TESTING_TO_MERCHANT_BUST_OUT` serialize/deserialize cleanly and trigger in `CrossSignalAnalyzer` with unit tests in `tests/test_risk_orchestrator.py`.
+2. **AC-2 (Automation Bridge Policy, Action & Summary)**: `BridgeRuleAction.CORRELATE_CARD_TESTING_MERCHANT`, `BridgePolicy` card-testing toggles, and `AutomationBridgeStore.summary()["card_testing_correlations_count"]` work with backward-compatible defaults in `tests/test_automation_bridge.py`.
+3. **AC-3 (Event-Driven & Manual Card-Testing ↔ Merchant ↔ SOAR Correlation)**: `CrossEngineAutomationBridge` handles `CARD_TESTING_ATTACK_DETECTED` and `BIN_THROTTLE_APPLIED` events and manual `correlate_card_testing_incident(...)` calls without recursion loops, applying merchant gateway throttles and triggering SOAR containment.
+4. **AC-4 (REST API & Prometheus Metrics)**: `POST /v1/automation/correlate-card-testing`, updated `POST /v1/automation/policy`, and `fraud_automation_bridge_card_testing_correlations_total` work end to end and are verified in `tests/test_api.py`.
+5. **AC-5 (CLI Workflow)**: `automation-correlate-card-testing` and updated `automation-summary` work end to end and are verified in `tests/test_cli.py` and live CLI execution.
+6. **AC-6 (All CI-Parity Checks & Remote CI Green)**: All local CI-parity checks (`ruff format --check src tests`, `ruff check src tests`, `mypy src`, `pip_audit --skip-editable`, `pytest --cov=fraud_detection --cov-report=term-missing`, `python -m build`, `twine check dist/*`) and remote CI workflow runs pass 100%.
+
+### Validation & CI Plan
+
+- Focused unit tests: `python -m pytest tests/test_risk_orchestrator.py tests/test_automation_bridge.py -v`
+- API & CLI integration tests: `python -m pytest tests/test_api.py tests/test_cli.py -k "automation"`
+- Full local CI parity: `ruff format --check src tests`, `ruff check src tests`, `mypy src`, `pip_audit --skip-editable`, `pytest --cov=fraud_detection --cov-report=term-missing`, `python -m build`, `twine check dist/*`
+- Remote CI: GitHub Actions `CI` workflow on `phase/card-testing-bridge-correlation` PR.
+
+### Exclusions
+
+- Live payment-processor merchant-account suspension APIs and external WAF rule pushes (out of scope for in-process reference engine).
+
+### Micro-Task Breakdown
+
+- Task 1: Define Phase 60 roadmap & initialize `docs/PROGRESS.md`.
+- Task 2: Add `RiskDomain.CARD_TESTING` and `CrossSignalPattern.CARD_TESTING_TO_MERCHANT_BUST_OUT` in `src/fraud_detection/risk_orchestrator.py` + unit tests in `tests/test_risk_orchestrator.py`.
+- Task 3: Extend `BridgeRuleAction`, `BridgePolicy`, `AutomationBridgeStore`, and `CrossEngineAutomationBridge` in `src/fraud_detection/automation_bridge.py` for Card-Testing ↔ Merchant ↔ SOAR correlation + unit tests in `tests/test_automation_bridge.py`.
+- Task 4: Wire `card_testing_engine` into `CrossEngineAutomationBridge`, add `POST /v1/automation/correlate-card-testing`, policy flags, and Prometheus counter in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
+- Task 5: Add `automation-correlate-card-testing` CLI command and `automation-summary` correlation output in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
+- Task 6: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`) and verify Completion Gate with 100% Green CI.
+
+### Micro-Commits
+- `9bdd5aa`..`0727735`: Added `RiskDomain.CARD_TESTING` and `CrossSignalPattern.CARD_TESTING_TO_MERCHANT_BUST_OUT` in `risk_orchestrator.py`, extended `CrossEngineAutomationBridge` (`BridgeRuleAction.CORRELATE_CARD_TESTING_MERCHANT`, `BridgePolicy` card-testing toggles, `correlate_card_testing_incident`, `CARD_TESTING_ATTACK_DETECTED` / `BIN_THROTTLE_APPLIED` EventBus handlers, `card_testing_correlations_count`), wired `card_testing_engine` into `CrossEngineAutomationBridge` in `api.py` with `POST /v1/automation/correlate-card-testing` and `fraud_automation_bridge_card_testing_correlations_total`, added `automation-correlate-card-testing` CLI command in `cli.py`, passed full local CI (`1288 passed`, `97.23%` total branch coverage) and remote GitHub Actions CI (`46544484343`), and documented architecture and usage.
+
+
 ## Contributing to the roadmap
 
 Open an issue or a pull request that references the relevant phase item.

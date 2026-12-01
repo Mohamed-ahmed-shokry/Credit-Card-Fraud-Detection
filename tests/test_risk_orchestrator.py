@@ -358,3 +358,27 @@ def test_app_scam_to_mule_beneficiary_cross_signal_pattern() -> None:
         ],
     )
     assert CrossSignalPattern.APP_SCAM_TO_MULE_BENEFICIARY in aml_assessment.patterns_detected
+
+
+def test_card_testing_to_merchant_bust_out_cross_signal_pattern() -> None:
+    orch = UnifiedRiskOrchestrator()
+    assessment = orch.evaluate_entity(
+        "merchant-ct-1",
+        signals=[
+            DomainRiskSignal(entity_id="merchant-ct-1", domain=RiskDomain.CARD_TESTING, score=0.90),
+            DomainRiskSignal(entity_id="merchant-ct-1", domain=RiskDomain.TRANSACTION, score=0.80),
+        ],
+    )
+    assert CrossSignalPattern.CARD_TESTING_TO_MERCHANT_BUST_OUT in assessment.patterns_detected
+    assert assessment.risk_level in {UnifiedRiskLevel.HIGH, UnifiedRiskLevel.CRITICAL}
+    restored = UnifiedRiskAssessment.from_dict(assessment.to_dict())
+    assert CrossSignalPattern.CARD_TESTING_TO_MERCHANT_BUST_OUT in restored.patterns_detected
+
+    fp_assessment = orch.evaluate_entity(
+        "merchant-ct-2",
+        signals=[
+            DomainRiskSignal(entity_id="merchant-ct-2", domain="card_testing", score=0.84),
+            DomainRiskSignal(entity_id="merchant-ct-2", domain=RiskDomain.FIRST_PARTY, score=0.76),
+        ],
+    )
+    assert CrossSignalPattern.CARD_TESTING_TO_MERCHANT_BUST_OUT in fp_assessment.patterns_detected

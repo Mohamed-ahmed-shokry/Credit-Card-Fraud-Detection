@@ -2793,8 +2793,22 @@ class AutomationPolicyRequest(BaseModel):
     auto_forward_wallet_signals: bool = True
     auto_forward_app_scam_signals: bool = True
     auto_correlate_mule_beneficiaries: bool = True
+    auto_forward_card_testing_signals: bool = True
+    auto_protect_merchant_gateways: bool = True
     min_soar_risk_level: UnifiedRiskLevel = UnifiedRiskLevel.HIGH
     cooldown_seconds: int = Field(default=300, ge=0)
+
+
+class AutomationCardTestingCorrelateRequest(BaseModel):
+    """Request payload for manually correlating a card-testing attack with Orchestrator/SOAR."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    merchant_id: str = Field(..., min_length=1)
+    bin_prefix: str = Field(default="unknown", min_length=1)
+    ip_address: str = Field(default="unknown", min_length=1)
+    risk_score: float = Field(default=0.88, ge=0.0, le=1.0)
+    tenant_id: str = Field(default="default", min_length=1)
 
 
 class AutomationAppScamCorrelateRequest(BaseModel):
@@ -3748,6 +3762,12 @@ def create_app(
         ["tenant_id"],
         registry=metrics_registry,
     )
+    automation_bridge_card_testing_correlations_counter = Counter(
+        "fraud_automation_bridge_card_testing_correlations_total",
+        "Total card-testing to merchant gateway correlations executed by the automation bridge.",
+        ["tenant_id"],
+        registry=metrics_registry,
+    )
     app_scam_evaluations_counter = Counter(
         "fraud_app_scam_evaluations_total",
         "Total Authorized Push Payment (APP) scam evaluations performed.",
@@ -4408,12 +4428,21 @@ def create_app(
         )
         application.state.wallet_anomalies_counter = wallet_anomalies_counter
         application.state.wallet_token_suspensions_counter = wallet_token_suspensions_counter
+        resolved_card_testing_engine = card_testing_engine or CardTestingDefenseEngine(
+            case_manager=application.state.case_manager,
+            event_bus=resolved_event_bus,
+        )
+        application.state.card_testing_engine = resolved_card_testing_engine
+        application.state.card_testing_evaluations_counter = card_testing_evaluations_counter
+        application.state.card_testing_signals_counter = card_testing_signals_counter
+        application.state.card_testing_throttles_counter = card_testing_throttles_counter
         resolved_automation_bridge = automation_bridge or CrossEngineAutomationBridge(
             event_bus=resolved_event_bus,
             orchestrator=resolved_risk_orchestrator,
             soar_engine=resolved_soar_engine,
             wallet_engine=resolved_wallet_engine,
             mule_engine=resolved_mule_engine,
+            card_testing_engine=resolved_card_testing_engine,
         )
         resolved_automation_bridge.attach()
         application.state.automation_bridge = resolved_automation_bridge
@@ -4429,6 +4458,9 @@ def create_app(
         application.state.automation_bridge_app_scam_correlations_counter = (
             automation_bridge_app_scam_correlations_counter
         )
+        application.state.automation_bridge_card_testing_correlations_counter = (
+            automation_bridge_card_testing_correlations_counter
+        )
         resolved_app_scam_engine = app_scam_engine or AppScamDefenseEngine(
             case_manager=application.state.case_manager,
             event_bus=resolved_event_bus,
@@ -4437,14 +4469,6 @@ def create_app(
         application.state.app_scam_evaluations_counter = app_scam_evaluations_counter
         application.state.app_scam_signals_counter = app_scam_signals_counter
         application.state.app_scam_holds_counter = app_scam_holds_counter
-        resolved_card_testing_engine = card_testing_engine or CardTestingDefenseEngine(
-            case_manager=application.state.case_manager,
-            event_bus=resolved_event_bus,
-        )
-        application.state.card_testing_engine = resolved_card_testing_engine
-        application.state.card_testing_evaluations_counter = card_testing_evaluations_counter
-        application.state.card_testing_signals_counter = card_testing_signals_counter
-        application.state.card_testing_throttles_counter = card_testing_throttles_counter
         application.state.audit_sink = resolved_audit_sink
         application.state.explanation_provider = explanation_provider
         application.state.fallback_mode = resolved_fallback_mode
@@ -9886,6 +9910,17 @@ def create_app(
             )
             if corr_c is not None:
                 corr_c.labels(tenant_id=record.tenant_id).inc()
+        if (
+            BridgeRuleAction(record.action) is BridgeRuleAction.CORRELATE_CARD_TESTING_MERCHANT
+            and BridgeDispatchStatus(record.status) is BridgeDispatchStatus.EXECUTED
+        ):
+            ct_corr_c = getattr(
+                request.app.state,
+                "automation_bridge_card_testing_correlations_counter",
+                None,
+            )
+            if ct_corr_c is not None:
+                ct_corr_c.labels(tenant_id=record.tenant_id).inc()
 
     @application.get(
         "/v1/automation/status",
@@ -9989,6 +10024,36 @@ def create_app(
             typology=payload.typology,
             tenant_id=payload.tenant_id,
             source_event_type="api.manual_app_scam_correlation",
+        )
+        _record_automation_metrics(request, record)
+        return _automation_dispatch_to_response(record)
+
+    @application.post(
+        "/v1/automation/correlate-card-testing",
+        response_model=AutomationDispatchResponse,
+        responses={500: {"description": "Automation bridge not initialized."}},
+        tags=["automation_bridge"],
+    )
+    async def automation_correlate_card_testing_endpoint(
+        payload: AutomationCardTestingCorrelateRequest,
+        request: Request,
+    ) -> AutomationDispatchResponse | JSONResponse:
+        """Correlate a card-testing attack with merchant throttling, Orchestrator, and SOAR."""
+        bridge: CrossEngineAutomationBridge | None = getattr(
+            request.app.state, "automation_bridge", None
+        )
+        if bridge is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Automation bridge not initialized."},
+            )
+        record = bridge.correlate_card_testing_incident(
+            merchant_id=payload.merchant_id,
+            bin_prefix=payload.bin_prefix,
+            ip_address=payload.ip_address,
+            risk_score=payload.risk_score,
+            tenant_id=payload.tenant_id,
+            source_event_type="api.manual_card_testing_correlation",
         )
         _record_automation_metrics(request, record)
         return _automation_dispatch_to_response(record)

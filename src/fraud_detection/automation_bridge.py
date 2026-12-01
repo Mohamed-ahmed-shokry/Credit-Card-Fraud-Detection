@@ -18,6 +18,11 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from fraud_detection.card_testing import (
+    BinThrottleRule,
+    CardTestingDefenseEngine,
+    ThrottleStatus,
+)
 from fraud_detection.events import EventBus, EventType, FraudDomainEvent
 from fraud_detection.mule_detection import (
     MuleDetectionEngine,
@@ -56,6 +61,7 @@ class BridgeRuleAction(StrEnum):
     INGEST_ORCHESTRATOR_SIGNAL = "ingest_orchestrator_signal"
     FULL_CONTAINMENT_CASCADE = "full_containment_cascade"
     CORRELATE_APP_SCAM_MULE = "correlate_app_scam_mule"
+    CORRELATE_CARD_TESTING_MERCHANT = "correlate_card_testing_merchant"
 
 
 class BridgeDispatchStatus(StrEnum):
@@ -77,6 +83,8 @@ class BridgePolicy:
     auto_forward_wallet_signals: bool = True
     auto_forward_app_scam_signals: bool = True
     auto_correlate_mule_beneficiaries: bool = True
+    auto_forward_card_testing_signals: bool = True
+    auto_protect_merchant_gateways: bool = True
     min_soar_risk_level: UnifiedRiskLevel | str = UnifiedRiskLevel.HIGH
     cooldown_seconds: int = 300
 
@@ -93,6 +101,8 @@ class BridgePolicy:
             "auto_forward_wallet_signals": self.auto_forward_wallet_signals,
             "auto_forward_app_scam_signals": self.auto_forward_app_scam_signals,
             "auto_correlate_mule_beneficiaries": self.auto_correlate_mule_beneficiaries,
+            "auto_forward_card_testing_signals": self.auto_forward_card_testing_signals,
+            "auto_protect_merchant_gateways": self.auto_protect_merchant_gateways,
             "min_soar_risk_level": UnifiedRiskLevel(self.min_soar_risk_level).value,
             "cooldown_seconds": self.cooldown_seconds,
         }
@@ -107,6 +117,12 @@ class BridgePolicy:
             auto_forward_app_scam_signals=bool(payload.get("auto_forward_app_scam_signals", True)),
             auto_correlate_mule_beneficiaries=bool(
                 payload.get("auto_correlate_mule_beneficiaries", True)
+            ),
+            auto_forward_card_testing_signals=bool(
+                payload.get("auto_forward_card_testing_signals", True)
+            ),
+            auto_protect_merchant_gateways=bool(
+                payload.get("auto_protect_merchant_gateways", True)
             ),
             min_soar_risk_level=UnifiedRiskLevel(
                 str(payload.get("min_soar_risk_level", "high")).lower()
@@ -279,11 +295,18 @@ class AutomationBridgeStore:
                 if BridgeRuleAction(rec.action) is BridgeRuleAction.CORRELATE_APP_SCAM_MULE
                 and BridgeDispatchStatus(rec.status) is BridgeDispatchStatus.EXECUTED
             )
+            card_testing_correlations = sum(
+                1
+                for rec in self._dispatches.values()
+                if BridgeRuleAction(rec.action) is BridgeRuleAction.CORRELATE_CARD_TESTING_MERCHANT
+                and BridgeDispatchStatus(rec.status) is BridgeDispatchStatus.EXECUTED
+            )
             return {
                 "dispatch_count": len(self._dispatches),
                 "soar_triggered_count": soar_triggered,
                 "tokens_suspended_count": tokens_suspended,
                 "app_scam_correlations_count": app_scam_correlations,
+                "card_testing_correlations_count": card_testing_correlations,
                 "by_status": by_status,
                 "by_action": by_action,
             }
@@ -337,6 +360,7 @@ class CrossEngineAutomationBridge:
         soar_engine: SoarEngine | None = None,
         wallet_engine: WalletFraudEngine | None = None,
         mule_engine: MuleDetectionEngine | None = None,
+        card_testing_engine: CardTestingDefenseEngine | None = None,
         policy: BridgePolicy | None = None,
         store: AutomationBridgeStore | None = None,
     ) -> None:
@@ -345,6 +369,7 @@ class CrossEngineAutomationBridge:
         self.soar_engine = soar_engine
         self.wallet_engine = wallet_engine
         self.mule_engine = mule_engine
+        self.card_testing_engine = card_testing_engine
         self.policy = policy or BridgePolicy()
         self.store = store or AutomationBridgeStore()
         self._lock = threading.RLock()
@@ -368,6 +393,8 @@ class CrossEngineAutomationBridge:
                 EventType.WALLET_TOKEN_SUSPENDED,
                 EventType.APP_SCAM_BLOCKED,
                 EventType.APP_SCAM_HOLD_RESOLVED,
+                EventType.CARD_TESTING_ATTACK_DETECTED,
+                EventType.BIN_THROTTLE_APPLIED,
             )
             for ev_type in watched:
                 tok = self.event_bus.subscribe(self._on_event, event_type=ev_type)
@@ -661,6 +688,11 @@ class CrossEngineAutomationBridge:
                 EventType.APP_SCAM_HOLD_RESOLVED,
             }:
                 return self._handle_app_scam_event(event, reference_time=now)
+            if event.event_type in {
+                EventType.CARD_TESTING_ATTACK_DETECTED,
+                EventType.BIN_THROTTLE_APPLIED,
+            }:
+                return self._handle_card_testing_event(event, reference_time=now)
             return None
 
     def _handle_app_scam_event(
@@ -862,6 +894,215 @@ class CrossEngineAutomationBridge:
                         "amount": float(amount),
                         "typology": typology,
                         "mule_risk_score": mule_risk_score,
+                        "patterns_detected": [p.value for p in patterns],
+                    },
+                )
+                self.store.save_dispatch(record)
+                self._emit_bridge_event(record)
+                return record
+            finally:
+                self._reentrancy_depth -= 1
+
+    def _handle_card_testing_event(
+        self,
+        event: FraudDomainEvent,
+        *,
+        reference_time: datetime,
+    ) -> BridgeDispatchRecord | None:
+        merchant_id = str(event.payload.get("merchant_id", "")).strip()
+        if not merchant_id:
+            if (
+                event.event_type is EventType.BIN_THROTTLE_APPLIED
+                and str(event.payload.get("target_type", "")).lower() == "merchant"
+            ):
+                merchant_id = str(event.payload.get("target_value", "")).strip()
+            if not merchant_id:
+                return None
+        bin_prefix = str(event.payload.get("bin_prefix") or event.payload.get("target_value") or "")
+        ip_address = str(event.payload.get("ip_address", ""))
+        raw_score = event.payload.get("risk_score")
+        risk_score = float(raw_score) if isinstance(raw_score, (int, float)) else 0.88
+        return self.correlate_card_testing_incident(
+            merchant_id=merchant_id,
+            bin_prefix=bin_prefix or "unknown",
+            ip_address=ip_address or "unknown",
+            risk_score=risk_score,
+            tenant_id=event.tenant_id,
+            source_event_id=event.event_id,
+            source_event_type=event.event_type.value,
+            reference_time=reference_time,
+        )
+
+    def correlate_card_testing_incident(
+        self,
+        *,
+        merchant_id: str,
+        bin_prefix: str = "unknown",
+        ip_address: str = "unknown",
+        risk_score: float = 0.88,
+        tenant_id: str = "default",
+        source_event_id: str | None = None,
+        source_event_type: str = "manual",
+        reference_time: datetime | None = None,
+    ) -> BridgeDispatchRecord:
+        """Correlate a card-testing attack with Orchestrator, merchant throttling, and SOAR."""
+        now = reference_time or datetime.now(UTC)
+        action = BridgeRuleAction.CORRELATE_CARD_TESTING_MERCHANT
+        with self._lock:
+            if not self.policy.enabled:
+                skipped = BridgeDispatchRecord(
+                    entity_id=merchant_id,
+                    tenant_id=tenant_id,
+                    action=action,
+                    status=BridgeDispatchStatus.SKIPPED_DISABLED,
+                    source_event_id=source_event_id,
+                    source_event_type=source_event_type,
+                    detail="Automation bridge is currently paused/disabled",
+                    dispatched_at=now.isoformat(),
+                )
+                self.store.save_dispatch(skipped)
+                self._emit_bridge_event(skipped)
+                return skipped
+
+            if self.store.is_in_cooldown(
+                tenant_id=tenant_id,
+                entity_id=merchant_id,
+                action=action,
+                cooldown_seconds=self.policy.cooldown_seconds,
+                reference_time=now,
+            ):
+                cooled = BridgeDispatchRecord(
+                    entity_id=merchant_id,
+                    tenant_id=tenant_id,
+                    action=action,
+                    status=BridgeDispatchStatus.SKIPPED_COOLDOWN,
+                    source_event_id=source_event_id,
+                    source_event_type=source_event_type,
+                    detail=(
+                        f"Merchant '{merchant_id}' is within "
+                        f"{self.policy.cooldown_seconds}s cooldown"
+                    ),
+                    dispatched_at=now.isoformat(),
+                )
+                self.store.save_dispatch(cooled)
+                self._emit_bridge_event(cooled)
+                return cooled
+
+            self._reentrancy_depth += 1
+            try:
+                orch_sig_id: str | None = None
+                merchant_throttle_id: str | None = None
+                patterns: list[CrossSignalPattern] = []
+                soar_exec_id: str | None = None
+                effective_score = max(0.0, min(1.0, float(risk_score)))
+
+                if self.policy.auto_forward_card_testing_signals and self.orchestrator is not None:
+                    ct_sig = DomainRiskSignal(
+                        entity_id=merchant_id,
+                        domain=RiskDomain.CARD_TESTING,
+                        score=effective_score,
+                        tenant_id=tenant_id,
+                        reason_codes=[f"card_testing:{bin_prefix}"],
+                        metadata={"bin_prefix": bin_prefix, "ip_address": ip_address},
+                    )
+                    self.orchestrator.ingest_signal(ct_sig)
+                    orch_sig_id = ct_sig.signal_id
+                    gw_sig = DomainRiskSignal(
+                        entity_id=merchant_id,
+                        domain=RiskDomain.TRANSACTION,
+                        score=round(effective_score * 0.85, 4),
+                        tenant_id=tenant_id,
+                        reason_codes=["card_testing_merchant_gateway_stress"],
+                        metadata={"bin_prefix": bin_prefix},
+                    )
+                    self.orchestrator.ingest_signal(gw_sig)
+
+                if (
+                    self.policy.auto_protect_merchant_gateways
+                    and self.card_testing_engine is not None
+                ):
+                    existing = self.card_testing_engine.store.list_throttles(
+                        tenant_id=tenant_id,
+                        target_type="merchant",
+                        status=ThrottleStatus.ACTIVE,
+                        limit=100,
+                    )
+                    matched = next((r for r in existing if r.target_value == merchant_id), None)
+                    if matched is not None:
+                        merchant_throttle_id = matched.throttle_id
+                    else:
+                        rule = BinThrottleRule(
+                            target_type="merchant",
+                            target_value=merchant_id,
+                            reason=(
+                                f"Bridge gateway protection for card-testing "
+                                f"(bin={bin_prefix}, score={effective_score:.2f})"
+                            ),
+                            tenant_id=tenant_id,
+                        )
+                        self.card_testing_engine.store.record_throttle(rule)
+                        merchant_throttle_id = rule.throttle_id
+
+                risk_level = (
+                    UnifiedRiskLevel.CRITICAL if effective_score >= 0.85 else UnifiedRiskLevel.HIGH
+                )
+                if self.orchestrator is not None and self.policy.auto_forward_card_testing_signals:
+                    unified = self.orchestrator.evaluate_entity(
+                        merchant_id,
+                        tenant_id=tenant_id,
+                        reference_time=now,
+                    )
+                    patterns = list(unified.patterns_detected)
+                    effective_score = max(effective_score, unified.composite_score)
+                    risk_level = unified.risk_level
+
+                min_rank = _RISK_ORDER[UnifiedRiskLevel(self.policy.min_soar_risk_level)]
+                if (
+                    self.policy.auto_trigger_soar
+                    and self.soar_engine is not None
+                    and _RISK_ORDER[risk_level] >= min_rank
+                ):
+                    soar_assessment = UnifiedRiskAssessment(
+                        assessment_id=source_event_id or f"ora_{uuid4().hex[:12]}",
+                        entity_id=merchant_id,
+                        tenant_id=tenant_id,
+                        composite_score=effective_score,
+                        risk_level=risk_level,
+                        action=OrchestratorAction.BLOCK_AND_ESCALATE,
+                        patterns_detected=patterns
+                        or [CrossSignalPattern.CARD_TESTING_TO_MERCHANT_BUST_OUT],
+                    )
+                    soar_rec = self.soar_engine.execute_for_assessment(
+                        soar_assessment,
+                        reference_time=now,
+                    )
+                    soar_exec_id = soar_rec.execution_id
+
+                self.store.record_cooldown(
+                    tenant_id=tenant_id,
+                    entity_id=merchant_id,
+                    action=action,
+                    reference_time=now,
+                )
+                record = BridgeDispatchRecord(
+                    entity_id=merchant_id,
+                    tenant_id=tenant_id,
+                    action=action,
+                    status=BridgeDispatchStatus.EXECUTED,
+                    source_event_id=source_event_id,
+                    source_event_type=source_event_type,
+                    soar_execution_id=soar_exec_id,
+                    orchestrator_signal_id=orch_sig_id,
+                    detail=(
+                        f"Card-testing (bin={bin_prefix}) correlated to merchant '{merchant_id}': "
+                        f"SOAR={soar_exec_id or 'none'}, throttle={merchant_throttle_id or 'none'}"
+                    ),
+                    dispatched_at=now.isoformat(),
+                    metadata={
+                        "merchant_id": merchant_id,
+                        "bin_prefix": bin_prefix,
+                        "ip_address": ip_address,
+                        "merchant_throttle_id": merchant_throttle_id,
                         "patterns_detected": [p.value for p in patterns],
                     },
                 )
