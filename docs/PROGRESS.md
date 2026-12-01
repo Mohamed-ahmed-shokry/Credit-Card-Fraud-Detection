@@ -7,7 +7,7 @@
 
 ## Task Status
 - [x] Task 1: Define Phase 60 roadmap & initialize `docs/PROGRESS.md`.
-- [ ] Task 2: Add `RiskDomain.CARD_TESTING` and `CrossSignalPattern.CARD_TESTING_TO_MERCHANT_BUST_OUT` in `src/fraud_detection/risk_orchestrator.py` + unit tests in `tests/test_risk_orchestrator.py`.
+- [x] Task 2: Add `RiskDomain.CARD_TESTING` and `CrossSignalPattern.CARD_TESTING_TO_MERCHANT_BUST_OUT` in `src/fraud_detection/risk_orchestrator.py` + unit tests in `tests/test_risk_orchestrator.py`.
 - [ ] Task 3: Extend `BridgeRuleAction`, `BridgePolicy`, `AutomationBridgeStore`, and `CrossEngineAutomationBridge` in `src/fraud_detection/automation_bridge.py` for Card-Testing ↔ Merchant ↔ SOAR correlation + unit tests in `tests/test_automation_bridge.py`.
 - [ ] Task 4: Wire `card_testing_engine` into `CrossEngineAutomationBridge`, add `POST /v1/automation/correlate-card-testing`, policy flags, and Prometheus counter in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
 - [ ] Task 5: Add `automation-correlate-card-testing` CLI command and `automation-summary` correlation output in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
@@ -16,7 +16,7 @@
 ## Acceptance Criteria Status
 | Criterion | Status | Evidence |
 |-----------|--------|----------|
-| AC-1 (Orchestrator `CARD_TESTING` Domain & Cross-Signal Pattern) | PENDING | — |
+| AC-1 (Orchestrator `CARD_TESTING` Domain & Cross-Signal Pattern) | PASSED | `RiskDomain.CARD_TESTING` and `CrossSignalPattern.CARD_TESTING_TO_MERCHANT_BUST_OUT` verified in `tests/test_risk_orchestrator.py` (`99.09%` branch coverage) |
 | AC-2 (Automation Bridge Policy, Action & Summary) | PENDING | — |
 | AC-3 (Event-Driven & Manual Card-Testing ↔ Merchant ↔ SOAR Correlation) | PENDING | — |
 | AC-4 (REST API & Prometheus Metrics) | PENDING | — |
