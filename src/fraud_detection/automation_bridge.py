@@ -56,6 +56,7 @@ class BridgeRuleAction(StrEnum):
     INGEST_ORCHESTRATOR_SIGNAL = "ingest_orchestrator_signal"
     FULL_CONTAINMENT_CASCADE = "full_containment_cascade"
     CORRELATE_APP_SCAM_MULE = "correlate_app_scam_mule"
+    CORRELATE_CARD_TESTING_MERCHANT = "correlate_card_testing_merchant"
 
 
 class BridgeDispatchStatus(StrEnum):
@@ -77,6 +78,8 @@ class BridgePolicy:
     auto_forward_wallet_signals: bool = True
     auto_forward_app_scam_signals: bool = True
     auto_correlate_mule_beneficiaries: bool = True
+    auto_forward_card_testing_signals: bool = True
+    auto_protect_merchant_gateways: bool = True
     min_soar_risk_level: UnifiedRiskLevel | str = UnifiedRiskLevel.HIGH
     cooldown_seconds: int = 300
 
@@ -93,6 +96,8 @@ class BridgePolicy:
             "auto_forward_wallet_signals": self.auto_forward_wallet_signals,
             "auto_forward_app_scam_signals": self.auto_forward_app_scam_signals,
             "auto_correlate_mule_beneficiaries": self.auto_correlate_mule_beneficiaries,
+            "auto_forward_card_testing_signals": self.auto_forward_card_testing_signals,
+            "auto_protect_merchant_gateways": self.auto_protect_merchant_gateways,
             "min_soar_risk_level": UnifiedRiskLevel(self.min_soar_risk_level).value,
             "cooldown_seconds": self.cooldown_seconds,
         }
@@ -107,6 +112,12 @@ class BridgePolicy:
             auto_forward_app_scam_signals=bool(payload.get("auto_forward_app_scam_signals", True)),
             auto_correlate_mule_beneficiaries=bool(
                 payload.get("auto_correlate_mule_beneficiaries", True)
+            ),
+            auto_forward_card_testing_signals=bool(
+                payload.get("auto_forward_card_testing_signals", True)
+            ),
+            auto_protect_merchant_gateways=bool(
+                payload.get("auto_protect_merchant_gateways", True)
             ),
             min_soar_risk_level=UnifiedRiskLevel(
                 str(payload.get("min_soar_risk_level", "high")).lower()
