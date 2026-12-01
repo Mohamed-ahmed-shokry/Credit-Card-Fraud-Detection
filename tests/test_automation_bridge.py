@@ -20,6 +20,12 @@ from fraud_detection.automation_bridge import (
     BridgeRuleAction,
     CrossEngineAutomationBridge,
 )
+from fraud_detection.card_testing import (
+    AuthOutcome,
+    AuthProbeEvent,
+    BinThrottleRule,
+    CardTestingDefenseEngine,
+)
 from fraud_detection.cases import CaseManager
 from fraud_detection.events import EventBus, EventType, FraudDomainEvent
 from fraud_detection.mule_detection import MuleDetectionEngine
@@ -457,3 +463,110 @@ def test_app_scam_to_mule_and_soar_live_event_bus_correlation() -> None:
     assert bare_rec.status is BridgeDispatchStatus.EXECUTED
     assert bare_rec.soar_execution_id is None
     assert bare_rec.orchestrator_signal_id is None
+
+
+def test_card_testing_to_merchant_gateway_and_soar_live_correlation() -> None:
+    bus = EventBus()
+    orch = UnifiedRiskOrchestrator(event_bus=bus)
+    soar = SoarEngine(event_bus=bus)
+    ct_engine = CardTestingDefenseEngine(event_bus=bus)
+    bridge = CrossEngineAutomationBridge(
+        event_bus=bus,
+        orchestrator=orch,
+        soar_engine=soar,
+        card_testing_engine=ct_engine,
+        policy=BridgePolicy(cooldown_seconds=300),
+    )
+    assert bridge.attach() is True
+
+    # 1. Live BIN sweep + micro-auth storm fires CARD_TESTING_ATTACK_DETECTED -> correlates merchant
+    t = "2026-12-01T02:00:00+00:00"
+    for i in range(3):
+        ct_engine.evaluate_probe(
+            AuthProbeEvent(
+                card_hash=f"ct_card_{i}",
+                bin_prefix="424242",
+                merchant_id="merchant_storm_1",
+                ip_address="203.0.113.80",
+                amount=0.50,
+                outcome=AuthOutcome.DECLINED_CVV,
+                attempted_at=t,
+                tenant_id="t_ct",
+            )
+        )
+
+    dispatches = bridge.store.list_dispatches(
+        entity_id="merchant_storm_1",
+        action=BridgeRuleAction.CORRELATE_CARD_TESTING_MERCHANT,
+    )
+    assert len(dispatches) == 1
+    rec = dispatches[0]
+    assert rec.status is BridgeDispatchStatus.EXECUTED
+    assert rec.orchestrator_signal_id is not None
+    assert rec.soar_execution_id is not None
+    assert rec.metadata["merchant_throttle_id"] is not None
+    assert "card_testing_to_merchant_bust_out" in rec.metadata["patterns_detected"]
+    assert bridge.store.summary()["card_testing_correlations_count"] == 1
+
+    # 2. Second correlation within cooldown -> SKIPPED_COOLDOWN
+    cooled = bridge.correlate_card_testing_incident(
+        merchant_id="merchant_storm_1",
+        bin_prefix="424242",
+        ip_address="203.0.113.80",
+        tenant_id="t_ct",
+    )
+    assert cooled.status is BridgeDispatchStatus.SKIPPED_COOLDOWN
+
+    # 3. Existing active merchant throttle is reused when cooldown is 0
+    bridge.update_policy(BridgePolicy(cooldown_seconds=0))
+    reused = bridge.correlate_card_testing_incident(
+        merchant_id="merchant_storm_1",
+        bin_prefix="424242",
+        tenant_id="t_ct",
+    )
+    assert reused.metadata["merchant_throttle_id"] == rec.metadata["merchant_throttle_id"]
+
+    # 4. BIN_THROTTLE_APPLIED with target_type="merchant" resolves merchant_id; non-merchant ignored
+    merch_evt = FraudDomainEvent(
+        event_type=EventType.BIN_THROTTLE_APPLIED,
+        tenant_id="t_ct",
+        payload=BinThrottleRule(
+            target_type="merchant",
+            target_value="merchant_throttle_evt",
+            reason="manual",
+            tenant_id="t_ct",
+        ).to_dict(),
+    )
+    evt_rec = bridge.handle_event(merch_evt)
+    assert evt_rec is not None
+    assert evt_rec.entity_id == "merchant_throttle_evt"
+
+    assert (
+        bridge.handle_event(
+            FraudDomainEvent(
+                event_type=EventType.BIN_THROTTLE_APPLIED,
+                payload={"target_type": "bin", "target_value": "411111"},
+            )
+        )
+        is None
+    )
+
+    # 5. Paused bridge -> SKIPPED_DISABLED & policy round-trip
+    bridge.pause()
+    paused = bridge.correlate_card_testing_incident(merchant_id="m_paused")
+    assert paused.status is BridgeDispatchStatus.SKIPPED_DISABLED
+    bridge.resume()
+
+    pol = BridgePolicy.from_dict(
+        {
+            "auto_forward_card_testing_signals": False,
+            "auto_protect_merchant_gateways": False,
+            "cooldown_seconds": 0,
+        }
+    )
+    assert pol.to_dict()["auto_protect_merchant_gateways"] is False
+    bare = CrossEngineAutomationBridge(policy=pol)
+    bare_ct = bare.correlate_card_testing_incident(merchant_id="m_bare", risk_score=0.75)
+    assert bare_ct.status is BridgeDispatchStatus.EXECUTED
+    assert bare_ct.soar_execution_id is None
+    assert bare_ct.metadata["merchant_throttle_id"] is None
