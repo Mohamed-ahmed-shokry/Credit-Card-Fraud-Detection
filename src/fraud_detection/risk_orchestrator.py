@@ -45,6 +45,7 @@ class RiskDomain(StrEnum):
     MULE = "mule"
     FIRST_PARTY = "first_party"
     APP_SCAM = "app_scam"
+    CARD_TESTING = "card_testing"
     TRANSACTION = "transaction"
     CUSTOM = "custom"
 
@@ -86,6 +87,7 @@ DEFAULT_DOMAIN_WEIGHTS: dict[str, float] = {
     RiskDomain.MULE.value: 1.15,
     RiskDomain.FIRST_PARTY.value: 0.95,
     RiskDomain.APP_SCAM.value: 1.15,
+    RiskDomain.CARD_TESTING.value: 1.15,
     RiskDomain.TRANSACTION.value: 1.00,
     RiskDomain.CUSTOM.value: 0.90,
 }
