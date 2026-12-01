@@ -10028,6 +10028,36 @@ def create_app(
         _record_automation_metrics(request, record)
         return _automation_dispatch_to_response(record)
 
+    @application.post(
+        "/v1/automation/correlate-card-testing",
+        response_model=AutomationDispatchResponse,
+        responses={500: {"description": "Automation bridge not initialized."}},
+        tags=["automation_bridge"],
+    )
+    async def automation_correlate_card_testing_endpoint(
+        payload: AutomationCardTestingCorrelateRequest,
+        request: Request,
+    ) -> AutomationDispatchResponse | JSONResponse:
+        """Correlate a card-testing attack with merchant throttling, Orchestrator, and SOAR."""
+        bridge: CrossEngineAutomationBridge | None = getattr(
+            request.app.state, "automation_bridge", None
+        )
+        if bridge is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Automation bridge not initialized."},
+            )
+        record = bridge.correlate_card_testing_incident(
+            merchant_id=payload.merchant_id,
+            bin_prefix=payload.bin_prefix,
+            ip_address=payload.ip_address,
+            risk_score=payload.risk_score,
+            tenant_id=payload.tenant_id,
+            source_event_type="api.manual_card_testing_correlation",
+        )
+        _record_automation_metrics(request, record)
+        return _automation_dispatch_to_response(record)
+
     @application.get(
         "/v1/automation/dispatches/{dispatch_id}",
         response_model=AutomationDispatchResponse,
