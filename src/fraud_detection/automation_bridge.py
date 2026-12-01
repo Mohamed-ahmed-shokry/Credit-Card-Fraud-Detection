@@ -290,11 +290,18 @@ class AutomationBridgeStore:
                 if BridgeRuleAction(rec.action) is BridgeRuleAction.CORRELATE_APP_SCAM_MULE
                 and BridgeDispatchStatus(rec.status) is BridgeDispatchStatus.EXECUTED
             )
+            card_testing_correlations = sum(
+                1
+                for rec in self._dispatches.values()
+                if BridgeRuleAction(rec.action) is BridgeRuleAction.CORRELATE_CARD_TESTING_MERCHANT
+                and BridgeDispatchStatus(rec.status) is BridgeDispatchStatus.EXECUTED
+            )
             return {
                 "dispatch_count": len(self._dispatches),
                 "soar_triggered_count": soar_triggered,
                 "tokens_suspended_count": tokens_suspended,
                 "app_scam_correlations_count": app_scam_correlations,
+                "card_testing_correlations_count": card_testing_correlations,
                 "by_status": by_status,
                 "by_action": by_action,
             }
