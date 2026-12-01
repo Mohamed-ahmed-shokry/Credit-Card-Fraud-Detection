@@ -1074,6 +1074,23 @@ flowchart LR
 - **Store, EventBus, API & CLI**: `CardTestingStore` maintains thread-safe probe, assessment, and throttle ledgers with capacity eviction and JSON persistence; `CardTestingDefenseEngine` escalates `HIGH`/`CRITICAL` attacks to `CaseManager` and emits `CARD_TESTING_EVALUATED`, `CARD_TESTING_ATTACK_DETECTED`, `BIN_THROTTLE_APPLIED`, and `BIN_THROTTLE_LIFTED`; FastAPI exposes `/v1/card-testing/*` endpoints and Prometheus counters (`fraud_card_testing_evaluations_total`, `fraud_card_testing_signals_total`, `fraud_card_testing_throttles_total`); Typer CLI exposes `card-testing-evaluate`, `card-testing-throttle-lift`, and `card-testing-summary`.
 
 
+## Phase 60 — Card-Testing ↔ Merchant Bust-Out Correlation & Cross-Engine Automation Bridge Integration
+
+Phase 60 connects `CardTestingDefenseEngine` (Phase 59) into `CrossEngineAutomationBridge` (Phase 56), `UnifiedRiskOrchestrator` (Phase 53), and `SoarEngine` (Phase 54) over `EventBus` so automated BIN/IP card-testing storms automatically correlate into merchant gateway throttle protection and reversible SOAR containment.
+
+```mermaid
+flowchart LR
+    CT["CardTestingDefenseEngine\n(Phase 59)"] -->|"CARD_TESTING_ATTACK_DETECTED\nBIN_THROTTLE_APPLIED"| Bus["EventBus"]
+    Bus --> Bridge["CrossEngineAutomationBridge\n(Cooldown + Zero-Recursion Guard)"]
+    Bridge -->|"Apply Merchant Gateway\nBinThrottleRule"| CT
+    Bridge -->|"Ingest CARD_TESTING + TRANSACTION\nDomainRiskSignals"| Orch["UnifiedRiskOrchestrator\n(CARD_TESTING_TO_MERCHANT_BUST_OUT)"]
+    Bridge -->|"Execute Containment Playbook"| Soar["SoarEngine\n(Phase 54)"]
+```
+
+- **Orchestrator & Bridge Extensions**: `RiskDomain.CARD_TESTING` and `CrossSignalPattern.CARD_TESTING_TO_MERCHANT_BUST_OUT` detect compound card-testing-to-merchant-bust-out attacks; `CrossEngineAutomationBridge.correlate_card_testing_incident(...)` and `BridgePolicy` flags (`auto_forward_card_testing_signals`, `auto_protect_merchant_gateways`) enforce per-merchant cooldowns and re-entrancy guards.
+- **API, Metrics & CLI**: FastAPI exposes `POST /v1/automation/correlate-card-testing` and `fraud_automation_bridge_card_testing_correlations_total`; Typer CLI exposes `automation-correlate-card-testing` and surfaces `Card-Testing Corr.` in `automation-summary`.
+
+
 ## Extension guidance
 
 
