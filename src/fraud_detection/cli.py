@@ -11908,6 +11908,7 @@ def _load_automation_state(
     wallet = WalletFraudEngine()
     orchestrator = UnifiedRiskOrchestrator()
     mule = MuleDetectionEngine()
+    card_testing = CardTestingDefenseEngine()
     if not store_file.exists():
         store = AutomationBridgeStore()
         return (
@@ -11917,6 +11918,7 @@ def _load_automation_state(
                 soar_engine=soar,
                 wallet_engine=wallet,
                 mule_engine=mule,
+                card_testing_engine=card_testing,
             ),
             store,
         )
@@ -11934,6 +11936,7 @@ def _load_automation_state(
             soar_engine=soar,
             wallet_engine=wallet,
             mule_engine=mule,
+            card_testing_engine=card_testing,
         ),
         store,
     )
@@ -12039,6 +12042,7 @@ def automation_summary(
         typer.echo(f"  SOAR Triggers:        {summary_data['soar_triggered_count']}")
         typer.echo(f"  Tokens Suspended:     {summary_data['tokens_suspended_count']}")
         typer.echo(f"  APP Scam Correlations:{summary_data['app_scam_correlations_count']:>2}")
+        typer.echo(f"  Card-Testing Corr.:   {summary_data['card_testing_correlations_count']}")
         for status_key, cnt in summary_data["by_status"].items():
             typer.echo(f"    {status_key:22s}: {cnt}")
     else:
@@ -12083,6 +12087,49 @@ def automation_correlate_app_scam(
         typer.echo(f"Action:            {BridgeRuleAction(record.action).value}")
         typer.echo(f"Status:            {BridgeDispatchStatus(record.status).value}")
         typer.echo(f"SOAR Execution:    {record.soar_execution_id or 'none'}")
+        patterns = record.metadata.get("patterns_detected", [])
+        typer.echo(f"Patterns Detected: {', '.join(patterns) if patterns else 'none'}")
+    else:
+        typer.echo(json.dumps(record.to_dict(), indent=2))
+
+
+@app.command("automation-correlate-card-testing")
+def automation_correlate_card_testing(
+    merchant_id: Annotated[str, typer.Option("--merchant", help="Targeted merchant gateway ID.")],
+    bin_prefix: Annotated[str, typer.Option("--bin", help="Probed BIN prefix.")] = "unknown",
+    ip_address: Annotated[str, typer.Option("--ip", help="Attacker client IP.")] = "unknown",
+    score: Annotated[float, typer.Option("--score", help="Card-testing risk score (0-1).")] = 0.88,
+    tenant_id: Annotated[str, typer.Option("--tenant-id", "-t", help="Tenant identifier.")] = (
+        "default"
+    ),
+    store_file: Annotated[
+        Path,
+        typer.Option("--store-file", "-s", help="Path to automation bridge state JSON file."),
+    ] = Path("automation_bridge_store.json"),
+    output_format: Annotated[
+        str, typer.Option("--format", "-f", help="Output format (table or json).")
+    ] = "table",
+) -> None:
+    """Correlate a card-testing storm with merchant gateway throttling, Orchestrator, and SOAR."""
+    if not 0.0 <= score <= 1.0:
+        _abort("score must be between 0.0 and 1.0")
+    bridge, store = _load_automation_state(store_file)
+    record = bridge.correlate_card_testing_incident(
+        merchant_id=merchant_id,
+        bin_prefix=bin_prefix,
+        ip_address=ip_address,
+        risk_score=score,
+        tenant_id=tenant_id,
+        source_event_type="cli.automation_correlate_card_testing",
+    )
+    _save_automation_state(store, store_file)
+    if output_format.lower() == "table":
+        typer.echo(f"Dispatch ID:       {record.dispatch_id}")
+        typer.echo(f"Merchant:          {record.entity_id}")
+        typer.echo(f"Action:            {BridgeRuleAction(record.action).value}")
+        typer.echo(f"Status:            {BridgeDispatchStatus(record.status).value}")
+        typer.echo(f"SOAR Execution:    {record.soar_execution_id or 'none'}")
+        typer.echo(f"Merchant Throttle: {record.metadata.get('merchant_throttle_id') or 'none'}")
         patterns = record.metadata.get("patterns_detected", [])
         typer.echo(f"Patterns Detected: {', '.join(patterns) if patterns else 'none'}")
     else:
