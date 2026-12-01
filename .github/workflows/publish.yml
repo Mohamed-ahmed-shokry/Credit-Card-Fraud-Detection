@@ -140,7 +140,7 @@ jobs:
           labels: ${{ steps.docker_meta.outputs.labels }}
 
       - name: Install Cosign
-        uses: sigstore/cosign-installer@v4.1.2
+        uses: sigstore/cosign-installer@v4.1.4
 
       # Keyless signing: cosign uses this job's OIDC identity, so no private
       # key or secret is stored anywhere.
