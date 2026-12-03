@@ -321,3 +321,89 @@ class PromoAbuseAssessment:
             assessed_at=str(payload.get("assessed_at", _utc_now_iso())),
             metadata=dict(payload.get("metadata", {})),
         )
+
+
+def _events_in_window(
+    event: PromoActivityEvent,
+    recent_events: list[PromoActivityEvent],
+    window_seconds: int,
+) -> list[PromoActivityEvent]:
+    now_dt = _parse_iso(event.occurred_at)
+    matched: list[PromoActivityEvent] = []
+    for prev in recent_events:
+        if prev.event_id == event.event_id:
+            continue
+        delta = (now_dt - _parse_iso(prev.occurred_at)).total_seconds()
+        if 0.0 <= delta <= window_seconds:
+            matched.append(prev)
+    return matched
+
+
+class CouponFarmingAnalyzer:
+    """Detects multi-account coupon farming and high-velocity voucher redemptions."""
+
+    def __init__(
+        self,
+        *,
+        window_seconds: int = 3600,
+        multi_account_threshold: int = 2,
+        velocity_threshold: int = 4,
+    ) -> None:
+        self.window_seconds = max(60, int(window_seconds))
+        self.multi_account_threshold = max(2, int(multi_account_threshold))
+        self.velocity_threshold = max(2, int(velocity_threshold))
+
+    def analyze(
+        self,
+        event: PromoActivityEvent,
+        recent_events: list[PromoActivityEvent],
+    ) -> list[PromoAbuseSignal]:
+        window = _events_in_window(event, recent_events, self.window_seconds)
+        all_events = [*window, event]
+        signals: list[PromoAbuseSignal] = []
+
+        if event.promo_code and (event.device_id or event.ip_address):
+            shared_accounts = {
+                e.account_id
+                for e in all_events
+                if e.promo_code == event.promo_code
+                and (
+                    (bool(event.device_id) and e.device_id == event.device_id)
+                    or (bool(event.ip_address) and e.ip_address == event.ip_address)
+                )
+            }
+            if len(shared_accounts) >= self.multi_account_threshold:
+                severity = 0.88 if len(shared_accounts) >= self.multi_account_threshold + 1 else 0.7
+                signals.append(
+                    PromoAbuseSignal(
+                        signal_type=PromoAbuseSignalType.MULTI_ACCOUNT_COUPON_FARMING,
+                        severity=severity,
+                        detail=(
+                            f"Promo '{event.promo_code}' redeemed across "
+                            f"{len(shared_accounts)} accounts on shared device/IP."
+                        ),
+                        evidence={
+                            "promo_code": event.promo_code,
+                            "distinct_accounts": len(shared_accounts),
+                        },
+                    )
+                )
+
+        same_actor = [
+            e
+            for e in all_events
+            if e.account_id == event.account_id
+            or (bool(event.device_id) and e.device_id == event.device_id)
+        ]
+        if len(same_actor) >= self.velocity_threshold:
+            severity = 0.82 if len(same_actor) >= self.velocity_threshold * 2 else 0.6
+            signals.append(
+                PromoAbuseSignal(
+                    signal_type=PromoAbuseSignalType.VOUCHER_VELOCITY_SPIKE,
+                    severity=severity,
+                    detail=f"Detected {len(same_actor)} promo/voucher redemptions in window.",
+                    evidence={"redemption_count": len(same_actor)},
+                )
+            )
+
+        return signals
