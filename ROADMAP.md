@@ -3402,9 +3402,9 @@ Connect `CardTestingDefenseEngine` (Phase 59) with `UnifiedRiskOrchestrator` (Ph
 - `9bdd5aa`..`0727735`: Added `RiskDomain.CARD_TESTING` and `CrossSignalPattern.CARD_TESTING_TO_MERCHANT_BUST_OUT` in `risk_orchestrator.py`, extended `CrossEngineAutomationBridge` (`BridgeRuleAction.CORRELATE_CARD_TESTING_MERCHANT`, `BridgePolicy` card-testing toggles, `correlate_card_testing_incident`, `CARD_TESTING_ATTACK_DETECTED` / `BIN_THROTTLE_APPLIED` EventBus handlers, `card_testing_correlations_count`), wired `card_testing_engine` into `CrossEngineAutomationBridge` in `api.py` with `POST /v1/automation/correlate-card-testing` and `fraud_automation_bridge_card_testing_correlations_total`, added `automation-correlate-card-testing` CLI command in `cli.py`, passed full local CI (`1288 passed`, `97.23%` total branch coverage) and remote GitHub Actions CI (`46544484343`), and documented architecture and usage.
 
 
-## Phase 61 — Promo, Referral & Loyalty Points Abuse Defense Engine (In Progress)
+## Phase 61 — Promo, Referral & Loyalty Points Abuse Defense Engine (Done)
 
-Status: In Progress.
+Status: Done.
 
 ### Objective
 
@@ -3461,6 +3461,9 @@ Deliver an in-process, zero-dependency **Promo, Referral & Loyalty Points Abuse 
 - Task 6: Wire `PromoAbuseDefenseEngine` into `create_app`, add `/v1/promo-abuse/*` REST endpoints and Prometheus counters in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
 - Task 7: Add `promo-abuse-evaluate`, `promo-abuse-freeze-resolve`, and `promo-abuse-summary` CLI commands in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
 - Task 8: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`) and verify Completion Gate with 100% Green CI.
+
+### Micro-Commits
+- `8eda5c7`..`68cc911`: Implemented `src/fraud_detection/promo_abuse.py` (`PromoEventType`, `PromoAbuseSignalType`, `PromoRiskLevel`, `PromoDefenseAction`, `WalletFreezeStatus`, `PromoActivityEvent`, `PromoAbuseSignal`, `LoyaltyWalletFreeze`, `PromoAbuseAssessment`, `CouponFarmingAnalyzer`, `ReferralRingAnalyzer`, `LoyaltyLiquidationAnalyzer`, `PromoAbuseStore`, `PromoAbuseDefenseEngine`), registered `PROMO_ABUSE_*` and `LOYALTY_WALLET_*` events in `events.py`, added `/v1/promo-abuse/*` REST endpoints and Prometheus counters in `api.py`, added `promo-abuse-evaluate`, `promo-abuse-freeze-resolve`, and `promo-abuse-summary` CLI commands in `cli.py`, added unit/API/CLI tests (`tests/test_promo_abuse.py`, `tests/test_api.py`, `tests/test_cli.py`), documented architecture and usage in `ARCHITECTURE.md` and `README.md`, and verified full local CI (`1298 passed`, `97.28%` total branch coverage, `build` + `twine check` passed) and 100% green remote GitHub Actions CI (run `47012211426`).
 
 
 ## Contributing to the roadmap
