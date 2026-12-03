@@ -5,6 +5,8 @@ from __future__ import annotations
 import pytest
 
 from fraud_detection.promo_abuse import (
+    CouponFarmingAnalyzer,
+    LoyaltyLiquidationAnalyzer,
     LoyaltyWalletFreeze,
     PromoAbuseAssessment,
     PromoAbuseSignal,
@@ -13,6 +15,7 @@ from fraud_detection.promo_abuse import (
     PromoDefenseAction,
     PromoEventType,
     PromoRiskLevel,
+    ReferralRingAnalyzer,
     WalletFreezeStatus,
     _clamp,
     _parse_iso,
@@ -106,3 +109,123 @@ def test_promo_signal_freeze_and_assessment_roundtrip() -> None:
     assert assessment.risk_level is PromoRiskLevel.CRITICAL
     assert assessment.action is PromoDefenseAction.BLOCK_AND_ESCALATE
     assert PromoAbuseAssessment.from_dict(assessment.to_dict()) == assessment
+
+
+def test_promo_analyzers_detect_all_five_signals() -> None:
+    t0 = "2026-12-03T03:00:00+00:00"
+    t1 = "2026-12-03T03:05:00+00:00"
+    stale_t = "2026-12-03T00:00:00+00:00"
+
+    coupon_analyzer = CouponFarmingAnalyzer()
+    referral_analyzer = ReferralRingAnalyzer()
+    loyalty_analyzer = LoyaltyLiquidationAnalyzer()
+
+    # Clean normal event
+    clean = PromoActivityEvent(
+        event_id="e_clean",
+        account_id="acct_clean",
+        event_type=PromoEventType.COUPON_REDEMPTION,
+        promo_value=10.0,
+        promo_code="SAVE10",
+        device_id="dev_clean",
+        ip_address="198.51.100.1",
+        occurred_at=t1,
+    )
+    stale = PromoActivityEvent(
+        event_id="e_stale",
+        account_id="acct_other",
+        event_type=PromoEventType.COUPON_REDEMPTION,
+        promo_value=10.0,
+        promo_code="SAVE10",
+        device_id="dev_clean",
+        occurred_at=stale_t,
+    )
+    assert coupon_analyzer.analyze(clean, [clean, stale]) == []
+    assert referral_analyzer.analyze(clean, [clean, stale]) == []
+    assert loyalty_analyzer.analyze(clean, [clean, stale]) == []
+
+    # Coupon farming + velocity spike
+    farm_history = [
+        PromoActivityEvent(
+            account_id=f"acct_farm_{i}",
+            event_type=PromoEventType.COUPON_REDEMPTION,
+            promo_value=15.0,
+            promo_code="FREE50",
+            device_id="dev_farm",
+            ip_address="203.0.113.10",
+            occurred_at=t0,
+        )
+        for i in range(3)
+    ]
+    farm_cur = PromoActivityEvent(
+        account_id="acct_farm_3",
+        event_type=PromoEventType.COUPON_REDEMPTION,
+        promo_value=15.0,
+        promo_code="FREE50",
+        device_id="dev_farm",
+        ip_address="203.0.113.10",
+        occurred_at=t1,
+    )
+    c_sigs = coupon_analyzer.analyze(farm_cur, farm_history)
+    assert {s.signal_type for s in c_sigs} == {
+        PromoAbuseSignalType.MULTI_ACCOUNT_COUPON_FARMING,
+        PromoAbuseSignalType.VOUCHER_VELOCITY_SPIKE,
+    }
+
+    # Self-referral ring + new-account bonus harvesting
+    ref_prior = PromoActivityEvent(
+        account_id="acct_ref_a",
+        event_type=PromoEventType.SIGNUP_BONUS,
+        promo_value=25.0,
+        device_id="dev_ring",
+        ip_address="203.0.113.20",
+        payment_instrument_hash="card_ring",
+        occurred_at=t0,
+    )
+    ref_claim = PromoActivityEvent(
+        account_id="acct_ref_b",
+        event_type=PromoEventType.REFERRAL_CLAIM,
+        promo_value=30.0,
+        referrer_account_id="acct_ref_a",
+        device_id="dev_ring",
+        email_domain="mailinator.com",
+        account_age_hours=2.0,
+        occurred_at=t1,
+    )
+    r_sigs = referral_analyzer.analyze(ref_claim, [ref_prior])
+    assert {s.signal_type for s in r_sigs} == {
+        PromoAbuseSignalType.SELF_REFERRAL_RING,
+        PromoAbuseSignalType.NEW_ACCOUNT_BONUS_HARVESTING,
+    }
+
+    # Loyalty point liquidation burst + balance drain
+    burn_hist = [
+        PromoActivityEvent(
+            account_id="acct_loy",
+            event_type=PromoEventType.LOYALTY_BURN,
+            promo_value=100.0,
+            occurred_at=t0,
+        )
+        for _ in range(2)
+    ]
+    burn_cur = PromoActivityEvent(
+        account_id="acct_loy",
+        event_type=PromoEventType.LOYALTY_BURN,
+        promo_value=200.0,
+        loyalty_balance_before=450.0,
+        occurred_at=t1,
+    )
+    l_sigs = loyalty_analyzer.analyze(burn_cur, burn_hist)
+    assert len(l_sigs) == 1
+    assert l_sigs[0].signal_type is PromoAbuseSignalType.LOYALTY_POINT_LIQUIDATION_BURST
+    assert l_sigs[0].severity == 0.90
+
+    # Clean single small loyalty burn -> []
+    small_burn = PromoActivityEvent(
+        account_id="acct_small",
+        event_type=PromoEventType.LOYALTY_BURN,
+        promo_value=10.0,
+        loyalty_balance_before=500.0,
+        occurred_at=t1,
+    )
+    assert loyalty_analyzer.analyze(small_burn, []) == []
