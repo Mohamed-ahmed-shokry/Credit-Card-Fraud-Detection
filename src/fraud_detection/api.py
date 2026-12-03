@@ -227,7 +227,11 @@ from fraud_detection.promo_abuse import (
     LoyaltyWalletFreeze,
     PromoAbuseAssessment,
     PromoAbuseDefenseEngine,
+    PromoAbuseSignalType,
+    PromoActivityEvent,
+    PromoDefenseAction,
     PromoEventType,
+    PromoRiskLevel,
     WalletFreezeStatus,
 )
 from fraud_detection.recalibration import BaseRecalibrator
@@ -10637,6 +10641,209 @@ def create_app(
         )
         if engine is None:
             return {"status": "uninitialized", "total_assessments": 0, "total_throttles": 0}
+        return {**engine.store.summary(tenant_id=tenant_id), "status": "operational"}
+
+    def _record_promo_abuse_metrics(
+        request: Request,
+        assessment: PromoAbuseAssessment,
+    ) -> None:
+        eval_c = getattr(request.app.state, "promo_abuse_evaluations_counter", None)
+        if eval_c is not None:
+            eval_c.labels(
+                tenant_id=assessment.tenant_id,
+                risk_level=PromoRiskLevel(assessment.risk_level).value,
+                action=PromoDefenseAction(assessment.action).value,
+            ).inc()
+        sig_c = getattr(request.app.state, "promo_abuse_signals_counter", None)
+        if sig_c is not None:
+            for sig in assessment.signals:
+                sig_c.labels(
+                    tenant_id=assessment.tenant_id,
+                    signal_type=PromoAbuseSignalType(sig.signal_type).value,
+                ).inc()
+        if assessment.freeze_id is not None:
+            frz_c = getattr(request.app.state, "promo_abuse_freezes_counter", None)
+            if frz_c is not None:
+                frz_c.labels(
+                    tenant_id=assessment.tenant_id,
+                    status=WalletFreezeStatus.ACTIVE.value,
+                ).inc()
+
+    @application.post(
+        "/v1/promo-abuse/evaluate",
+        response_model=PromoAbuseAssessmentResponse,
+        responses={500: {"description": "Promo abuse engine not initialized."}},
+        tags=["promo_abuse"],
+    )
+    async def promo_abuse_evaluate_endpoint(
+        payload: PromoAbuseEvaluateRequest,
+        request: Request,
+    ) -> PromoAbuseAssessmentResponse | JSONResponse:
+        """Evaluate a promo, referral, or loyalty burn event for abuse."""
+        engine: PromoAbuseDefenseEngine | None = getattr(
+            request.app.state, "promo_abuse_engine", None
+        )
+        if engine is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Promo abuse engine not initialized."},
+            )
+        event = PromoActivityEvent(**payload.model_dump())
+        assessment = engine.evaluate_activity(event)
+        _record_promo_abuse_metrics(request, assessment)
+        return _promo_abuse_assessment_to_response(assessment)
+
+    @application.get(
+        "/v1/promo-abuse/assessments",
+        response_model=PromoAbuseAssessmentListResponse,
+        responses={500: {"description": "Promo abuse engine not initialized."}},
+        tags=["promo_abuse"],
+    )
+    async def promo_abuse_list_assessments_endpoint(
+        request: Request,
+        tenant_id: str | None = None,
+        account_id: str | None = None,
+        event_type: PromoEventType | None = None,
+        risk_level: PromoRiskLevel | None = None,
+        limit: int = Query(default=100, ge=1, le=1000),
+    ) -> PromoAbuseAssessmentListResponse | JSONResponse:
+        """List promo/loyalty abuse assessments with optional filters."""
+        engine: PromoAbuseDefenseEngine | None = getattr(
+            request.app.state, "promo_abuse_engine", None
+        )
+        if engine is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Promo abuse engine not initialized."},
+            )
+        items = engine.store.list_assessments(
+            tenant_id=tenant_id,
+            account_id=account_id,
+            event_type=event_type,
+            risk_level=risk_level,
+            limit=limit,
+        )
+        return PromoAbuseAssessmentListResponse(
+            total_count=len(items),
+            assessments=[_promo_abuse_assessment_to_response(item) for item in items],
+        )
+
+    @application.get(
+        "/v1/promo-abuse/assessments/{assessment_id}",
+        response_model=PromoAbuseAssessmentResponse,
+        responses={
+            404: {"description": "Assessment not found."},
+            500: {"description": "Promo abuse engine not initialized."},
+        },
+        tags=["promo_abuse"],
+    )
+    async def promo_abuse_get_assessment_endpoint(
+        assessment_id: str,
+        request: Request,
+    ) -> PromoAbuseAssessmentResponse | JSONResponse:
+        """Retrieve a specific promo/loyalty abuse assessment."""
+        engine: PromoAbuseDefenseEngine | None = getattr(
+            request.app.state, "promo_abuse_engine", None
+        )
+        if engine is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Promo abuse engine not initialized."},
+            )
+        rec = engine.store.get_assessment(assessment_id)
+        if rec is None:
+            return JSONResponse(
+                status_code=404,
+                content={"detail": f"Promo abuse assessment '{assessment_id}' not found."},
+            )
+        return _promo_abuse_assessment_to_response(rec)
+
+    @application.get(
+        "/v1/promo-abuse/freezes",
+        response_model=PromoAbuseFreezeListResponse,
+        responses={500: {"description": "Promo abuse engine not initialized."}},
+        tags=["promo_abuse"],
+    )
+    async def promo_abuse_list_freezes_endpoint(
+        request: Request,
+        tenant_id: str | None = None,
+        account_id: str | None = None,
+        status: WalletFreezeStatus | None = None,
+        limit: int = Query(default=100, ge=1, le=1000),
+    ) -> PromoAbuseFreezeListResponse | JSONResponse:
+        """List loyalty wallet freezes."""
+        engine: PromoAbuseDefenseEngine | None = getattr(
+            request.app.state, "promo_abuse_engine", None
+        )
+        if engine is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Promo abuse engine not initialized."},
+            )
+        items = engine.store.list_freezes(
+            tenant_id=tenant_id,
+            account_id=account_id,
+            status=status,
+            limit=limit,
+        )
+        return PromoAbuseFreezeListResponse(
+            total_count=len(items),
+            freezes=[_promo_abuse_freeze_to_response(item) for item in items],
+        )
+
+    @application.post(
+        "/v1/promo-abuse/freezes/{freeze_id}/resolve",
+        response_model=PromoAbuseFreezeResponse,
+        responses={
+            400: {"description": "Invalid freeze resolution request."},
+            404: {"description": "Loyalty wallet freeze not found."},
+            500: {"description": "Promo abuse engine not initialized."},
+        },
+        tags=["promo_abuse"],
+    )
+    async def promo_abuse_resolve_freeze_endpoint(
+        freeze_id: str,
+        payload: PromoAbuseFreezeResolveRequest,
+        request: Request,
+    ) -> PromoAbuseFreezeResponse | JSONResponse:
+        """Resolve an active loyalty wallet freeze."""
+        engine: PromoAbuseDefenseEngine | None = getattr(
+            request.app.state, "promo_abuse_engine", None
+        )
+        if engine is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Promo abuse engine not initialized."},
+            )
+        try:
+            freeze = engine.resolve_freeze(freeze_id, outcome=payload.outcome, note=payload.note)
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"detail": str(exc)})
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
+        frz_c = getattr(request.app.state, "promo_abuse_freezes_counter", None)
+        if frz_c is not None:
+            frz_c.labels(
+                tenant_id=freeze.tenant_id,
+                status=WalletFreezeStatus(freeze.status).value,
+            ).inc()
+        return _promo_abuse_freeze_to_response(freeze)
+
+    @application.get(
+        "/v1/promo-abuse/metrics",
+        response_model=dict[str, Any],
+        tags=["promo_abuse"],
+    )
+    async def promo_abuse_metrics_endpoint(
+        request: Request,
+        tenant_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Return operational summary metrics for the promo/loyalty abuse defense engine."""
+        engine: PromoAbuseDefenseEngine | None = getattr(
+            request.app.state, "promo_abuse_engine", None
+        )
+        if engine is None:
+            return {"status": "uninitialized", "total_assessments": 0, "total_freezes": 0}
         return {**engine.store.summary(tenant_id=tenant_id), "status": "operational"}
 
     @application.get(
