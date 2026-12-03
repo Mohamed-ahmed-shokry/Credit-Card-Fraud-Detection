@@ -407,3 +407,90 @@ class CouponFarmingAnalyzer:
             )
 
         return signals
+
+
+_DISPOSABLE_EMAIL_DOMAINS = frozenset(
+    {"mailinator.com", "guerrillamail.com", "tempmail.com", "10minutemail.com", "yopmail.com"}
+)
+
+
+class ReferralRingAnalyzer:
+    """Detects self-referral rings and new-account signup bonus harvesting."""
+
+    def __init__(
+        self,
+        *,
+        new_account_hours_threshold: float = 24.0,
+        high_bonus_value_threshold: float = 20.0,
+    ) -> None:
+        self.new_account_hours_threshold = max(1.0, float(new_account_hours_threshold))
+        self.high_bonus_value_threshold = max(1.0, float(high_bonus_value_threshold))
+
+    def analyze(
+        self,
+        event: PromoActivityEvent,
+        recent_events: list[PromoActivityEvent],
+    ) -> list[PromoAbuseSignal]:
+        signals: list[PromoAbuseSignal] = []
+
+        if event.event_type is PromoEventType.REFERRAL_CLAIM and event.referrer_account_id:
+            referrer = event.referrer_account_id
+            direct_self = referrer == event.account_id
+            reciprocal = any(
+                e.account_id == referrer and e.referrer_account_id == event.account_id
+                for e in recent_events
+            )
+            shared_infra = any(
+                e.account_id == referrer
+                and (
+                    (bool(event.device_id) and e.device_id == event.device_id)
+                    or (bool(event.ip_address) and e.ip_address == event.ip_address)
+                    or (
+                        event.payment_instrument_hash is not None
+                        and e.payment_instrument_hash == event.payment_instrument_hash
+                    )
+                )
+                for e in recent_events
+            )
+            if direct_self or reciprocal or shared_infra:
+                severity = 0.92 if (direct_self or reciprocal) else 0.80
+                signals.append(
+                    PromoAbuseSignal(
+                        signal_type=PromoAbuseSignalType.SELF_REFERRAL_RING,
+                        severity=severity,
+                        detail="Self-referral, reciprocal ring, or shared-infrastructure claim.",
+                        evidence={
+                            "referrer_account_id": referrer,
+                            "direct_self": direct_self,
+                            "reciprocal": reciprocal,
+                            "shared_infra": shared_infra,
+                        },
+                    )
+                )
+
+        if (
+            event.event_type in {PromoEventType.SIGNUP_BONUS, PromoEventType.REFERRAL_CLAIM}
+            and event.account_age_hours <= self.new_account_hours_threshold
+            and event.promo_value >= self.high_bonus_value_threshold
+        ):
+            disposable = event.email_domain in _DISPOSABLE_EMAIL_DOMAINS
+            shared_device_prior = bool(event.device_id) and any(
+                e.account_id != event.account_id and e.device_id == event.device_id
+                for e in recent_events
+            )
+            if disposable or shared_device_prior:
+                severity = 0.85 if (disposable and shared_device_prior) else 0.65
+                signals.append(
+                    PromoAbuseSignal(
+                        signal_type=PromoAbuseSignalType.NEW_ACCOUNT_BONUS_HARVESTING,
+                        severity=severity,
+                        detail="New account harvesting bonus via disposable/shared infra.",
+                        evidence={
+                            "account_age_hours": event.account_age_hours,
+                            "disposable_email": disposable,
+                            "shared_device": shared_device_prior,
+                        },
+                    )
+                )
+
+        return signals
