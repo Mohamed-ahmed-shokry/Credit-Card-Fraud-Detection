@@ -17,6 +17,9 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from fraud_detection.cases import CaseManager
+from fraud_detection.events import EventBus, EventType, FraudDomainEvent
+
 
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
@@ -728,3 +731,204 @@ class PromoAbuseStore:
         for item in data.get("freezes", []):
             store.record_freeze(LoyaltyWalletFreeze.from_dict(item))
         return store
+
+
+class PromoAbuseDefenseEngine:
+    """Orchestrates promo/loyalty abuse detection, wallet freezes, cases, and EventBus events."""
+
+    def __init__(
+        self,
+        *,
+        store: PromoAbuseStore | None = None,
+        coupon_analyzer: CouponFarmingAnalyzer | None = None,
+        referral_analyzer: ReferralRingAnalyzer | None = None,
+        loyalty_analyzer: LoyaltyLiquidationAnalyzer | None = None,
+        case_manager: CaseManager | None = None,
+        event_bus: EventBus | None = None,
+        verify_threshold: float = 0.30,
+        revoke_threshold: float = 0.55,
+        freeze_threshold: float = 0.72,
+        block_threshold: float = 0.85,
+    ) -> None:
+        self.store = store or PromoAbuseStore()
+        self.coupon_analyzer = coupon_analyzer or CouponFarmingAnalyzer()
+        self.referral_analyzer = referral_analyzer or ReferralRingAnalyzer()
+        self.loyalty_analyzer = loyalty_analyzer or LoyaltyLiquidationAnalyzer()
+        self.case_manager = case_manager
+        self.event_bus = event_bus
+        self.verify_threshold = _clamp(verify_threshold)
+        self.revoke_threshold = _clamp(revoke_threshold)
+        self.freeze_threshold = _clamp(freeze_threshold)
+        self.block_threshold = _clamp(block_threshold)
+        self._lock = threading.RLock()
+
+    def _emit_event(
+        self,
+        event_type: EventType,
+        *,
+        tenant_id: str,
+        payload: dict[str, Any],
+    ) -> None:
+        if self.event_bus is None:
+            return
+        self.event_bus.publish(
+            FraudDomainEvent(
+                event_type=event_type,
+                tenant_id=tenant_id,
+                payload=payload,
+            )
+        )
+
+    def _score_signals(self, signals: list[PromoAbuseSignal]) -> float:
+        if not signals:
+            return 0.0
+        residual = 1.0
+        for sig in signals:
+            residual *= 1.0 - _clamp(sig.severity)
+        return round(_clamp(1.0 - residual), 4)
+
+    def _route_score(self, score: float) -> tuple[PromoRiskLevel, PromoDefenseAction]:
+        if score >= self.block_threshold:
+            return PromoRiskLevel.CRITICAL, PromoDefenseAction.BLOCK_AND_ESCALATE
+        if score >= self.freeze_threshold:
+            return PromoRiskLevel.HIGH, PromoDefenseAction.FREEZE_LOYALTY_WALLET
+        if score >= self.revoke_threshold:
+            return PromoRiskLevel.HIGH, PromoDefenseAction.REVOKE_PROMO_CREDIT
+        if score >= self.verify_threshold:
+            return PromoRiskLevel.MEDIUM, PromoDefenseAction.REQUIRE_IDENTITY_VERIFICATION
+        return PromoRiskLevel.LOW, PromoDefenseAction.ALLOW
+
+    def _escalate_case(
+        self,
+        *,
+        event: PromoActivityEvent,
+        score: float,
+        signals: list[PromoAbuseSignal],
+    ) -> str | None:
+        if self.case_manager is None:
+            return None
+        created = self.case_manager.create_case(
+            transaction_id=f"promo_abuse:{event.event_id}",
+            fraud_score=score,
+            tenant_id=event.tenant_id,
+            metadata={
+                "source": "promo_abuse_defense_engine",
+                "account_id": event.account_id,
+                "event_type": PromoEventType(event.event_type).value,
+                "promo_value": event.promo_value,
+                "signals": [PromoAbuseSignalType(s.signal_type).value for s in signals],
+            },
+        )
+        return created.case_id
+
+    def evaluate_activity(self, event: PromoActivityEvent) -> PromoAbuseAssessment:
+        """Evaluate an inbound promo, referral, or loyalty burn event for abuse."""
+        with self._lock:
+            existing_freeze = self.store.find_active_freeze(
+                account_id=event.account_id,
+                tenant_id=event.tenant_id,
+            )
+            recent = self.store.recent_events(tenant_id=event.tenant_id)
+            signals = [
+                *self.coupon_analyzer.analyze(event, recent),
+                *self.referral_analyzer.analyze(event, recent),
+                *self.loyalty_analyzer.analyze(event, recent),
+            ]
+            score = self._score_signals(signals)
+            if existing_freeze is not None:
+                score = max(score, 0.90)
+            risk_level, action = self._route_score(score)
+
+            freeze_id: str | None = (
+                existing_freeze.freeze_id if existing_freeze is not None else None
+            )
+            newly_frozen: LoyaltyWalletFreeze | None = None
+            if existing_freeze is None and action in {
+                PromoDefenseAction.FREEZE_LOYALTY_WALLET,
+                PromoDefenseAction.BLOCK_AND_ESCALATE,
+            }:
+                freeze = LoyaltyWalletFreeze(
+                    account_id=event.account_id,
+                    event_id=event.event_id,
+                    frozen_value=event.promo_value,
+                    reason=f"Auto-frozen loyalty wallet ({action.value}, score={score:.2f})",
+                    tenant_id=event.tenant_id,
+                )
+                self.store.record_freeze(freeze)
+                freeze_id = freeze.freeze_id
+                newly_frozen = freeze
+
+            case_id: str | None = None
+            if risk_level in {PromoRiskLevel.HIGH, PromoRiskLevel.CRITICAL}:
+                case_id = self._escalate_case(event=event, score=score, signals=signals)
+
+            assessment = PromoAbuseAssessment(
+                event_id=event.event_id,
+                account_id=event.account_id,
+                event_type=event.event_type,
+                promo_value=event.promo_value,
+                risk_score=score,
+                risk_level=risk_level,
+                action=action,
+                tenant_id=event.tenant_id,
+                signals=signals,
+                freeze_id=freeze_id,
+                case_id=case_id,
+                metadata=dict(event.metadata),
+            )
+            self.store.record_event(event)
+            self.store.record_assessment(assessment)
+
+        self._emit_event(
+            EventType.PROMO_ABUSE_EVALUATED,
+            tenant_id=event.tenant_id,
+            payload=assessment.to_dict(),
+        )
+        if risk_level in {PromoRiskLevel.HIGH, PromoRiskLevel.CRITICAL}:
+            self._emit_event(
+                EventType.PROMO_ABUSE_DETECTED,
+                tenant_id=event.tenant_id,
+                payload=assessment.to_dict(),
+            )
+        if newly_frozen is not None:
+            self._emit_event(
+                EventType.LOYALTY_WALLET_FROZEN,
+                tenant_id=event.tenant_id,
+                payload=newly_frozen.to_dict(),
+            )
+        return assessment
+
+    def resolve_freeze(
+        self,
+        freeze_id: str,
+        *,
+        outcome: WalletFreezeStatus | str,
+        note: str = "",
+    ) -> LoyaltyWalletFreeze:
+        """Resolve an active loyalty wallet freeze as RELEASED or CONFIRMED_ABUSE_FORFEITED."""
+        resolved = (
+            outcome
+            if isinstance(outcome, WalletFreezeStatus)
+            else WalletFreezeStatus(str(outcome).lower())
+        )
+        if resolved == WalletFreezeStatus.ACTIVE:
+            raise ValueError(
+                "Freeze resolution outcome must be 'released' or 'confirmed_abuse_forfeited'"
+            )
+        with self._lock:
+            freeze = self.store.get_freeze(freeze_id)
+            if freeze is None:
+                raise KeyError(f"Loyalty wallet freeze '{freeze_id}' not found")
+            if freeze.status != WalletFreezeStatus.ACTIVE:
+                raise ValueError(f"Loyalty wallet freeze '{freeze_id}' is already {freeze.status}")
+            freeze.status = resolved
+            freeze.resolved_at = _utc_now_iso()
+            freeze.resolution_note = note.strip()
+            self.store.record_freeze(freeze)
+
+        self._emit_event(
+            EventType.LOYALTY_WALLET_RESOLVED,
+            tenant_id=freeze.tenant_id,
+            payload=freeze.to_dict(),
+        )
+        return freeze
