@@ -494,3 +494,62 @@ class ReferralRingAnalyzer:
                 )
 
         return signals
+
+
+class LoyaltyLiquidationAnalyzer:
+    """Detects sudden loyalty point liquidation bursts and high balance-drain burns."""
+
+    def __init__(
+        self,
+        *,
+        window_seconds: int = 1800,
+        burn_burst_threshold: int = 3,
+        balance_drain_ratio: float = 0.75,
+        min_liquidation_value: float = 50.0,
+    ) -> None:
+        self.window_seconds = max(60, int(window_seconds))
+        self.burn_burst_threshold = max(2, int(burn_burst_threshold))
+        self.balance_drain_ratio = _clamp(balance_drain_ratio, 0.1, 1.0)
+        self.min_liquidation_value = max(1.0, float(min_liquidation_value))
+
+    def analyze(
+        self,
+        event: PromoActivityEvent,
+        recent_events: list[PromoActivityEvent],
+    ) -> list[PromoAbuseSignal]:
+        if event.event_type is not PromoEventType.LOYALTY_BURN:
+            return []
+
+        window = _events_in_window(event, recent_events, self.window_seconds)
+        account_burns = [
+            e
+            for e in [*window, event]
+            if e.account_id == event.account_id and e.event_type is PromoEventType.LOYALTY_BURN
+        ]
+        burst = len(account_burns) >= self.burn_burst_threshold
+
+        drained = False
+        drain_ratio = 0.0
+        if event.loyalty_balance_before is not None and event.loyalty_balance_before > 0:
+            cumulative = sum(e.promo_value for e in account_burns)
+            drain_ratio = cumulative / event.loyalty_balance_before
+            if drain_ratio >= self.balance_drain_ratio and cumulative >= self.min_liquidation_value:
+                drained = True
+
+        if not burst and not drained:
+            return []
+
+        severity = 0.90 if (burst and drained) else (0.78 if drained else 0.68)
+        return [
+            PromoAbuseSignal(
+                signal_type=PromoAbuseSignalType.LOYALTY_POINT_LIQUIDATION_BURST,
+                severity=severity,
+                detail="Rapid loyalty point liquidation or high balance-drain burn detected.",
+                evidence={
+                    "burn_count": len(account_burns),
+                    "burst": burst,
+                    "drained": drained,
+                    "drain_ratio": round(drain_ratio, 4),
+                },
+            )
+        ]
