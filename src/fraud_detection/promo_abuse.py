@@ -8,9 +8,12 @@ CaseManager and EventBus.
 
 from __future__ import annotations
 
+import json
+import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -553,3 +556,175 @@ class LoyaltyLiquidationAnalyzer:
                 },
             )
         ]
+
+
+class PromoAbuseStore:
+    """Thread-safe ledger of promo events, abuse assessments, and loyalty wallet freezes."""
+
+    def __init__(self, *, max_records: int = 5000) -> None:
+        self.max_records = max(1, int(max_records))
+        self._lock = threading.RLock()
+        self._events: list[PromoActivityEvent] = []
+        self._assessments: dict[str, PromoAbuseAssessment] = {}
+        self._assessment_order: list[str] = []
+        self._freezes: dict[str, LoyaltyWalletFreeze] = {}
+        self._freeze_order: list[str] = []
+
+    def record_event(self, event: PromoActivityEvent) -> None:
+        with self._lock:
+            self._events.append(event)
+            if len(self._events) > self.max_records:
+                self._events = self._events[-self.max_records :]
+
+    def recent_events(self, *, tenant_id: str | None = None) -> list[PromoActivityEvent]:
+        with self._lock:
+            return [
+                item for item in self._events if tenant_id is None or item.tenant_id == tenant_id
+            ]
+
+    def record_assessment(self, assessment: PromoAbuseAssessment) -> None:
+        with self._lock:
+            if assessment.assessment_id not in self._assessments:
+                self._assessment_order.append(assessment.assessment_id)
+            self._assessments[assessment.assessment_id] = assessment
+            while len(self._assessment_order) > self.max_records:
+                evicted = self._assessment_order.pop(0)
+                self._assessments.pop(evicted, None)
+
+    def get_assessment(self, assessment_id: str) -> PromoAbuseAssessment | None:
+        with self._lock:
+            return self._assessments.get(assessment_id)
+
+    def list_assessments(
+        self,
+        *,
+        tenant_id: str | None = None,
+        account_id: str | None = None,
+        event_type: PromoEventType | str | None = None,
+        risk_level: PromoRiskLevel | str | None = None,
+        limit: int = 100,
+    ) -> list[PromoAbuseAssessment]:
+        et_filter = PromoEventType(str(event_type).lower()) if event_type is not None else None
+        lvl_filter = PromoRiskLevel(str(risk_level).lower()) if risk_level is not None else None
+        with self._lock:
+            items = [self._assessments[aid] for aid in reversed(self._assessment_order)]
+        filtered = [
+            item
+            for item in items
+            if (tenant_id is None or item.tenant_id == tenant_id)
+            and (account_id is None or item.account_id == account_id)
+            and (et_filter is None or item.event_type == et_filter)
+            and (lvl_filter is None or item.risk_level == lvl_filter)
+        ]
+        return filtered[: max(1, int(limit))]
+
+    def record_freeze(self, freeze: LoyaltyWalletFreeze) -> None:
+        with self._lock:
+            if freeze.freeze_id not in self._freezes:
+                self._freeze_order.append(freeze.freeze_id)
+            self._freezes[freeze.freeze_id] = freeze
+            while len(self._freeze_order) > self.max_records:
+                evicted = self._freeze_order.pop(0)
+                self._freezes.pop(evicted, None)
+
+    def get_freeze(self, freeze_id: str) -> LoyaltyWalletFreeze | None:
+        with self._lock:
+            return self._freezes.get(freeze_id)
+
+    def find_active_freeze(
+        self,
+        *,
+        account_id: str,
+        tenant_id: str,
+    ) -> LoyaltyWalletFreeze | None:
+        with self._lock:
+            for fid in reversed(self._freeze_order):
+                frz = self._freezes[fid]
+                if (
+                    frz.status == WalletFreezeStatus.ACTIVE
+                    and frz.account_id == account_id
+                    and frz.tenant_id == tenant_id
+                ):
+                    return frz
+        return None
+
+    def list_freezes(
+        self,
+        *,
+        tenant_id: str | None = None,
+        account_id: str | None = None,
+        status: WalletFreezeStatus | str | None = None,
+        limit: int = 100,
+    ) -> list[LoyaltyWalletFreeze]:
+        status_filter = WalletFreezeStatus(str(status).lower()) if status is not None else None
+        with self._lock:
+            items = [self._freezes[fid] for fid in reversed(self._freeze_order)]
+        filtered = [
+            item
+            for item in items
+            if (tenant_id is None or item.tenant_id == tenant_id)
+            and (account_id is None or item.account_id == account_id)
+            and (status_filter is None or item.status == status_filter)
+        ]
+        return filtered[: max(1, int(limit))]
+
+    def summary(self, *, tenant_id: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            assessments = [
+                self._assessments[aid]
+                for aid in self._assessment_order
+                if tenant_id is None or self._assessments[aid].tenant_id == tenant_id
+            ]
+            freezes = [
+                self._freezes[fid]
+                for fid in self._freeze_order
+                if tenant_id is None or self._freezes[fid].tenant_id == tenant_id
+            ]
+        by_level: dict[str, int] = {lvl.value: 0 for lvl in PromoRiskLevel}
+        by_action: dict[str, int] = {act.value: 0 for act in PromoDefenseAction}
+        protected_value = 0.0
+        for item in assessments:
+            by_level[PromoRiskLevel(item.risk_level).value] += 1
+            by_action[PromoDefenseAction(item.action).value] += 1
+            if item.action in {
+                PromoDefenseAction.REVOKE_PROMO_CREDIT,
+                PromoDefenseAction.FREEZE_LOYALTY_WALLET,
+                PromoDefenseAction.BLOCK_AND_ESCALATE,
+            }:
+                protected_value += item.promo_value
+        freezes_by_status: dict[str, int] = {st.value: 0 for st in WalletFreezeStatus}
+        for frz in freezes:
+            freezes_by_status[WalletFreezeStatus(frz.status).value] += 1
+        return {
+            "total_assessments": len(assessments),
+            "by_risk_level": by_level,
+            "by_action": by_action,
+            "total_freezes": len(freezes),
+            "freezes_by_status": freezes_by_status,
+            "protected_promo_value": round(protected_value, 2),
+        }
+
+    def save(self, path: str | Path) -> Path:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            payload = {
+                "max_records": self.max_records,
+                "events": [e.to_dict() for e in self._events],
+                "assessments": [self._assessments[aid].to_dict() for aid in self._assessment_order],
+                "freezes": [self._freezes[fid].to_dict() for fid in self._freeze_order],
+            }
+        target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return target
+
+    @classmethod
+    def load(cls, path: str | Path) -> PromoAbuseStore:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        store = cls(max_records=int(data.get("max_records", 5000)))
+        for item in data.get("events", []):
+            store.record_event(PromoActivityEvent.from_dict(item))
+        for item in data.get("assessments", []):
+            store.record_assessment(PromoAbuseAssessment.from_dict(item))
+        for item in data.get("freezes", []):
+            store.record_freeze(LoyaltyWalletFreeze.from_dict(item))
+        return store
