@@ -168,3 +168,156 @@ class PromoActivityEvent:
             occurred_at=str(payload.get("occurred_at", _utc_now_iso())),
             metadata=dict(payload.get("metadata", {})),
         )
+
+
+@dataclass(slots=True)
+class PromoAbuseSignal:
+    """Individual promo, referral, or loyalty abuse risk signal."""
+
+    signal_type: PromoAbuseSignalType | str
+    severity: float
+    detail: str
+    evidence: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.signal_type, PromoAbuseSignalType):
+            self.signal_type = PromoAbuseSignalType(str(self.signal_type).lower())
+        self.severity = round(_clamp(self.severity), 4)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "signal_type": PromoAbuseSignalType(self.signal_type).value,
+            "severity": self.severity,
+            "detail": self.detail,
+            "evidence": dict(self.evidence),
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> PromoAbuseSignal:
+        return cls(
+            signal_type=PromoAbuseSignalType(str(payload["signal_type"]).lower()),
+            severity=float(payload.get("severity", 0.0)),
+            detail=str(payload.get("detail", "")),
+            evidence=dict(payload.get("evidence", {})),
+        )
+
+
+@dataclass(slots=True)
+class LoyaltyWalletFreeze:
+    """Reversible freeze placed on a suspected abusive loyalty/promo wallet."""
+
+    account_id: str
+    event_id: str
+    frozen_value: float
+    reason: str
+    tenant_id: str = "default"
+    freeze_id: str = field(default_factory=lambda: f"lwf_{uuid4().hex[:12]}")
+    status: WalletFreezeStatus | str = WalletFreezeStatus.ACTIVE
+    created_at: str = field(default_factory=_utc_now_iso)
+    resolved_at: str | None = None
+    resolution_note: str = ""
+
+    def __post_init__(self) -> None:
+        self.account_id = self.account_id.strip()
+        if not self.account_id:
+            raise ValueError("account_id must not be empty")
+        self.frozen_value = max(0.0, float(self.frozen_value))
+        if not isinstance(self.status, WalletFreezeStatus):
+            self.status = WalletFreezeStatus(str(self.status).lower())
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "freeze_id": self.freeze_id,
+            "account_id": self.account_id,
+            "event_id": self.event_id,
+            "frozen_value": self.frozen_value,
+            "reason": self.reason,
+            "tenant_id": self.tenant_id,
+            "status": WalletFreezeStatus(self.status).value,
+            "created_at": self.created_at,
+            "resolved_at": self.resolved_at,
+            "resolution_note": self.resolution_note,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> LoyaltyWalletFreeze:
+        return cls(
+            freeze_id=str(payload.get("freeze_id", f"lwf_{uuid4().hex[:12]}")),
+            account_id=str(payload["account_id"]),
+            event_id=str(payload["event_id"]),
+            frozen_value=float(payload.get("frozen_value", 0.0)),
+            reason=str(payload.get("reason", "")),
+            tenant_id=str(payload.get("tenant_id", "default")),
+            status=WalletFreezeStatus(str(payload.get("status", "active")).lower()),
+            created_at=str(payload.get("created_at", _utc_now_iso())),
+            resolved_at=(
+                str(payload["resolved_at"]) if payload.get("resolved_at") is not None else None
+            ),
+            resolution_note=str(payload.get("resolution_note", "")),
+        )
+
+
+@dataclass(slots=True)
+class PromoAbuseAssessment:
+    """Calibrated promo/loyalty abuse risk assessment and defense action."""
+
+    event_id: str
+    account_id: str
+    event_type: PromoEventType | str
+    promo_value: float
+    risk_score: float
+    risk_level: PromoRiskLevel | str
+    action: PromoDefenseAction | str
+    tenant_id: str = "default"
+    assessment_id: str = field(default_factory=lambda: f"paa_{uuid4().hex[:12]}")
+    signals: list[PromoAbuseSignal] = field(default_factory=list)
+    freeze_id: str | None = None
+    case_id: str | None = None
+    assessed_at: str = field(default_factory=_utc_now_iso)
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.event_type, PromoEventType):
+            self.event_type = PromoEventType(str(self.event_type).lower())
+        self.risk_score = round(_clamp(self.risk_score), 4)
+        if not isinstance(self.risk_level, PromoRiskLevel):
+            self.risk_level = PromoRiskLevel(str(self.risk_level).lower())
+        if not isinstance(self.action, PromoDefenseAction):
+            self.action = PromoDefenseAction(str(self.action).lower())
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "assessment_id": self.assessment_id,
+            "event_id": self.event_id,
+            "account_id": self.account_id,
+            "event_type": PromoEventType(self.event_type).value,
+            "promo_value": self.promo_value,
+            "risk_score": self.risk_score,
+            "risk_level": PromoRiskLevel(self.risk_level).value,
+            "action": PromoDefenseAction(self.action).value,
+            "tenant_id": self.tenant_id,
+            "signals": [sig.to_dict() for sig in self.signals],
+            "freeze_id": self.freeze_id,
+            "case_id": self.case_id,
+            "assessed_at": self.assessed_at,
+            "metadata": dict(self.metadata),
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> PromoAbuseAssessment:
+        return cls(
+            assessment_id=str(payload.get("assessment_id", f"paa_{uuid4().hex[:12]}")),
+            event_id=str(payload["event_id"]),
+            account_id=str(payload["account_id"]),
+            event_type=PromoEventType(str(payload["event_type"]).lower()),
+            promo_value=float(payload["promo_value"]),
+            risk_score=float(payload["risk_score"]),
+            risk_level=PromoRiskLevel(str(payload["risk_level"]).lower()),
+            action=PromoDefenseAction(str(payload["action"]).lower()),
+            tenant_id=str(payload.get("tenant_id", "default")),
+            signals=[PromoAbuseSignal.from_dict(item) for item in payload.get("signals", [])],
+            freeze_id=str(payload["freeze_id"]) if payload.get("freeze_id") is not None else None,
+            case_id=str(payload["case_id"]) if payload.get("case_id") is not None else None,
+            assessed_at=str(payload.get("assessed_at", _utc_now_iso())),
+            metadata=dict(payload.get("metadata", {})),
+        )
