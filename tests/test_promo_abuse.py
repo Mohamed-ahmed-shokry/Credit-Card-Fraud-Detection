@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
+from fraud_detection.cases import CaseManager
+from fraud_detection.events import EventBus, EventType, FraudDomainEvent
 from fraud_detection.promo_abuse import (
     CouponFarmingAnalyzer,
     LoyaltyLiquidationAnalyzer,
     LoyaltyWalletFreeze,
     PromoAbuseAssessment,
+    PromoAbuseDefenseEngine,
     PromoAbuseSignal,
     PromoAbuseSignalType,
+    PromoAbuseStore,
     PromoActivityEvent,
     PromoDefenseAction,
     PromoEventType,
@@ -229,3 +235,167 @@ def test_promo_analyzers_detect_all_five_signals() -> None:
         occurred_at=t1,
     )
     assert loyalty_analyzer.analyze(small_burn, []) == []
+
+
+def test_promo_abuse_store_eviction_filtering_and_persistence(tmp_path: Path) -> None:
+    store = PromoAbuseStore(max_records=2)
+    for idx in range(3):
+        ev = PromoActivityEvent(
+            event_id=f"e_{idx}",
+            account_id=f"acct_{idx}",
+            event_type=PromoEventType.COUPON_REDEMPTION,
+            promo_value=20.0 * (idx + 1),
+            tenant_id="t1" if idx < 2 else "t2",
+        )
+        store.record_event(ev)
+        assessment = PromoAbuseAssessment(
+            assessment_id=f"a_{idx}",
+            event_id=ev.event_id,
+            account_id=ev.account_id,
+            event_type=ev.event_type,
+            promo_value=ev.promo_value,
+            risk_score=0.3 * idx,
+            risk_level=PromoRiskLevel.HIGH if idx == 2 else PromoRiskLevel.LOW,
+            action=(
+                PromoDefenseAction.FREEZE_LOYALTY_WALLET if idx == 2 else PromoDefenseAction.ALLOW
+            ),
+            tenant_id=ev.tenant_id,
+        )
+        store.record_assessment(assessment)
+        freeze = LoyaltyWalletFreeze(
+            freeze_id=f"f_{idx}",
+            account_id=ev.account_id,
+            event_id=ev.event_id,
+            frozen_value=ev.promo_value,
+            reason="test",
+            tenant_id=ev.tenant_id,
+        )
+        store.record_freeze(freeze)
+
+    assert len(store.recent_events()) == 2
+    assert store.get_assessment("a_0") is None
+    assert store.get_assessment("a_2") is not None
+    assert store.get_freeze("f_0") is None
+    assert store.get_freeze("f_2") is not None
+    assert (
+        len(
+            store.list_assessments(
+                tenant_id="t2",
+                account_id="acct_2",
+                event_type="coupon_redemption",
+                risk_level="high",
+            )
+        )
+        == 1
+    )
+    assert len(store.list_freezes(tenant_id="t2", account_id="acct_2", status="active")) == 1
+
+    saved = store.save(tmp_path / "promo_store.json")
+    loaded = PromoAbuseStore.load(saved)
+    assert loaded.summary() == store.summary()
+    assert loaded.summary()["protected_promo_value"] == 60.0
+
+
+def test_promo_abuse_engine_end_to_end_freezes_cases_and_events() -> None:
+    events: list[FraudDomainEvent] = []
+    bus = EventBus()
+    for et in (
+        EventType.PROMO_ABUSE_EVALUATED,
+        EventType.PROMO_ABUSE_DETECTED,
+        EventType.LOYALTY_WALLET_FROZEN,
+        EventType.LOYALTY_WALLET_RESOLVED,
+    ):
+        bus.subscribe(events.append, event_type=et)
+
+    case_mgr = CaseManager()
+    engine = PromoAbuseDefenseEngine(case_manager=case_mgr, event_bus=bus)
+
+    # 1. Clean low-risk redemption -> ALLOW
+    low = engine.evaluate_activity(
+        PromoActivityEvent(
+            account_id="acct_ok",
+            event_type=PromoEventType.COUPON_REDEMPTION,
+            promo_value=10.0,
+            promo_code="WELCOME10",
+            device_id="dev_ok",
+        )
+    )
+    assert low.risk_level is PromoRiskLevel.LOW
+    assert low.action is PromoDefenseAction.ALLOW
+    assert low.freeze_id is None
+    assert low.case_id is None
+
+    # 2. Direct self-referral -> CRITICAL + auto wallet freeze + CaseManager escalation
+    abuse = engine.evaluate_activity(
+        PromoActivityEvent(
+            account_id="acct_abuser",
+            event_type=PromoEventType.REFERRAL_CLAIM,
+            promo_value=75.0,
+            referrer_account_id="acct_abuser",
+            device_id="dev_abuser",
+        )
+    )
+    assert abuse.risk_level is PromoRiskLevel.CRITICAL
+    assert abuse.action is PromoDefenseAction.BLOCK_AND_ESCALATE
+    assert abuse.freeze_id is not None
+    assert abuse.case_id is not None
+
+    # 3. Subsequent event on already-frozen account hits active freeze immediately
+    repeat = engine.evaluate_activity(
+        PromoActivityEvent(
+            account_id="acct_abuser",
+            event_type=PromoEventType.COUPON_REDEMPTION,
+            promo_value=5.0,
+        )
+    )
+    assert repeat.freeze_id == abuse.freeze_id
+    assert repeat.action is PromoDefenseAction.BLOCK_AND_ESCALATE
+
+    # 4. Resolve freeze & error paths
+    resolved = engine.resolve_freeze(
+        abuse.freeze_id,
+        outcome=WalletFreezeStatus.CONFIRMED_ABUSE_FORFEITED,
+        note="Self-referral confirmed",
+    )
+    assert resolved.status is WalletFreezeStatus.CONFIRMED_ABUSE_FORFEITED
+    assert resolved.resolved_at is not None
+
+    with pytest.raises(ValueError, match="already"):
+        engine.resolve_freeze(abuse.freeze_id, outcome="released")
+    with pytest.raises(ValueError, match="outcome must be"):
+        engine.resolve_freeze(abuse.freeze_id, outcome="active")
+    with pytest.raises(KeyError, match="not found"):
+        engine.resolve_freeze("lwf_missing", outcome="released")
+
+    # Verify all 4 EventBus event types fired
+    assert {e.event_type for e in events} == {
+        EventType.PROMO_ABUSE_EVALUATED,
+        EventType.PROMO_ABUSE_DETECTED,
+        EventType.LOYALTY_WALLET_FROZEN,
+        EventType.LOYALTY_WALLET_RESOLVED,
+    }
+
+    # Verify routing thresholds & bare engine (no case_manager, no event_bus)
+    bare = PromoAbuseDefenseEngine()
+    assert bare._route_score(0.40) == (  # noqa: SLF001
+        PromoRiskLevel.MEDIUM,
+        PromoDefenseAction.REQUIRE_IDENTITY_VERIFICATION,
+    )
+    assert bare._route_score(0.60) == (  # noqa: SLF001
+        PromoRiskLevel.HIGH,
+        PromoDefenseAction.REVOKE_PROMO_CREDIT,
+    )
+    assert bare._route_score(0.78) == (  # noqa: SLF001
+        PromoRiskLevel.HIGH,
+        PromoDefenseAction.FREEZE_LOYALTY_WALLET,
+    )
+    bare_res = bare.evaluate_activity(
+        PromoActivityEvent(
+            account_id="acct_bare",
+            event_type=PromoEventType.REFERRAL_CLAIM,
+            promo_value=50.0,
+            referrer_account_id="acct_bare",
+        )
+    )
+    assert bare_res.case_id is None
+    assert bare_res.risk_level is PromoRiskLevel.CRITICAL
