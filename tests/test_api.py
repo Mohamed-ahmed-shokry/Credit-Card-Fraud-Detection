@@ -7967,3 +7967,118 @@ def test_automation_bridge_card_testing_merchant_correlation_api(
             json={"merchant_id": "m1"},
         )
         assert err.status_code == 500
+
+
+def test_promo_abuse_api_end_to_end_and_metrics(api_context: tuple[Path, Any, Path]) -> None:
+    """Validate /v1/promo-abuse/* evaluation, wallet freezes, resolution, and Prometheus metrics."""
+    _, model, _ = api_context
+    app = create_app(model=model)
+
+    with TestClient(app) as client:
+        # Self-referral triggers CRITICAL + auto loyalty wallet freeze + CaseManager escalation
+        ev = client.post(
+            "/v1/promo-abuse/evaluate",
+            json={
+                "account_id": "acct-promo-1",
+                "event_type": "referral_claim",
+                "promo_value": 50.0,
+                "referrer_account_id": "acct-promo-1",
+                "device_id": "dev-promo-1",
+                "tenant_id": "tenant-pa",
+            },
+        )
+        assert ev.status_code == 200
+        body = ev.json()
+        assert body["risk_level"] == "critical"
+        assert body["action"] == "block_and_escalate"
+        assert body["freeze_id"] is not None
+        assert body["case_id"] is not None
+        aid = body["assessment_id"]
+        fid = body["freeze_id"]
+
+        # Get & list assessments
+        get_a = client.get(f"/v1/promo-abuse/assessments/{aid}")
+        assert get_a.status_code == 200
+        assert get_a.json()["assessment_id"] == aid
+
+        list_a = client.get(
+            "/v1/promo-abuse/assessments?tenant_id=tenant-pa&event_type=referral_claim"
+        )
+        assert list_a.status_code == 200
+        assert list_a.json()["total_count"] == 1
+
+        # List & resolve freeze
+        list_f = client.get("/v1/promo-abuse/freezes?status=active")
+        assert list_f.status_code == 200
+        assert list_f.json()["total_count"] == 1
+
+        res = client.post(
+            f"/v1/promo-abuse/freezes/{fid}/resolve",
+            json={"outcome": "confirmed_abuse_forfeited", "note": "Self-referral ring"},
+        )
+        assert res.status_code == 200
+        assert res.json()["status"] == "confirmed_abuse_forfeited"
+
+        # Already resolved -> 400
+        assert (
+            client.post(
+                f"/v1/promo-abuse/freezes/{fid}/resolve",
+                json={"outcome": "released"},
+            ).status_code
+            == 400
+        )
+
+        # Metrics & Prometheus
+        met = client.get("/v1/promo-abuse/metrics?tenant_id=tenant-pa")
+        assert met.status_code == 200
+        assert met.json()["status"] == "operational"
+        assert met.json()["total_assessments"] == 1
+        assert met.json()["freezes_by_status"]["confirmed_abuse_forfeited"] == 1
+
+        prom = client.get("/metrics")
+        assert prom.status_code == 200
+        assert "fraud_promo_abuse_evaluations_total" in prom.text
+        assert "fraud_promo_abuse_signals_total" in prom.text
+        assert "fraud_promo_abuse_freezes_total" in prom.text
+
+
+def test_promo_abuse_api_error_branches(api_context: tuple[Path, Any, Path]) -> None:
+    """Validate 404 and 500 error branches on /v1/promo-abuse/* endpoints."""
+    _, model, _ = api_context
+    app = create_app(model=model)
+
+    with TestClient(app) as client:
+        assert client.get("/v1/promo-abuse/assessments/missing").status_code == 404
+        assert (
+            client.post(
+                "/v1/promo-abuse/freezes/missing/resolve",
+                json={"outcome": "released"},
+            ).status_code
+            == 404
+        )
+
+        app.state.promo_abuse_engine = None
+        assert (
+            client.post(
+                "/v1/promo-abuse/evaluate",
+                json={
+                    "account_id": "a1",
+                    "event_type": "coupon_redemption",
+                    "promo_value": 10.0,
+                },
+            ).status_code
+            == 500
+        )
+        assert client.get("/v1/promo-abuse/assessments").status_code == 500
+        assert client.get("/v1/promo-abuse/assessments/a1").status_code == 500
+        assert client.get("/v1/promo-abuse/freezes").status_code == 500
+        assert (
+            client.post(
+                "/v1/promo-abuse/freezes/f1/resolve",
+                json={"outcome": "released"},
+            ).status_code
+            == 500
+        )
+        uninit = client.get("/v1/promo-abuse/metrics")
+        assert uninit.status_code == 200
+        assert uninit.json()["status"] == "uninitialized"
