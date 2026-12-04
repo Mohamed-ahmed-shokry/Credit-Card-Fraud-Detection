@@ -29,6 +29,10 @@ from fraud_detection.mule_detection import (
     MuleTransferRecord,
     TransferDirection,
 )
+from fraud_detection.promo_abuse import (
+    LoyaltyWalletFreeze,
+    PromoAbuseDefenseEngine,
+)
 from fraud_detection.risk_orchestrator import (
     CrossSignalPattern,
     DomainRiskSignal,
@@ -377,6 +381,7 @@ class CrossEngineAutomationBridge:
         wallet_engine: WalletFraudEngine | None = None,
         mule_engine: MuleDetectionEngine | None = None,
         card_testing_engine: CardTestingDefenseEngine | None = None,
+        promo_abuse_engine: PromoAbuseDefenseEngine | None = None,
         policy: BridgePolicy | None = None,
         store: AutomationBridgeStore | None = None,
     ) -> None:
@@ -386,6 +391,7 @@ class CrossEngineAutomationBridge:
         self.wallet_engine = wallet_engine
         self.mule_engine = mule_engine
         self.card_testing_engine = card_testing_engine
+        self.promo_abuse_engine = promo_abuse_engine
         self.policy = policy or BridgePolicy()
         self.store = store or AutomationBridgeStore()
         self._lock = threading.RLock()
@@ -411,6 +417,8 @@ class CrossEngineAutomationBridge:
                 EventType.APP_SCAM_HOLD_RESOLVED,
                 EventType.CARD_TESTING_ATTACK_DETECTED,
                 EventType.BIN_THROTTLE_APPLIED,
+                EventType.PROMO_ABUSE_DETECTED,
+                EventType.LOYALTY_WALLET_FROZEN,
             )
             for ev_type in watched:
                 tok = self.event_bus.subscribe(self._on_event, event_type=ev_type)
@@ -709,6 +717,11 @@ class CrossEngineAutomationBridge:
                 EventType.BIN_THROTTLE_APPLIED,
             }:
                 return self._handle_card_testing_event(event, reference_time=now)
+            if event.event_type in {
+                EventType.PROMO_ABUSE_DETECTED,
+                EventType.LOYALTY_WALLET_FROZEN,
+            }:
+                return self._handle_promo_abuse_event(event, reference_time=now)
             return None
 
     def _handle_app_scam_event(
@@ -1119,6 +1132,204 @@ class CrossEngineAutomationBridge:
                         "bin_prefix": bin_prefix,
                         "ip_address": ip_address,
                         "merchant_throttle_id": merchant_throttle_id,
+                        "patterns_detected": [p.value for p in patterns],
+                    },
+                )
+                self.store.save_dispatch(record)
+                self._emit_bridge_event(record)
+                return record
+            finally:
+                self._reentrancy_depth -= 1
+
+    def _handle_promo_abuse_event(
+        self,
+        event: FraudDomainEvent,
+        *,
+        reference_time: datetime,
+    ) -> BridgeDispatchRecord | None:
+        account_id = str(event.payload.get("account_id", "")).strip()
+        if not account_id:
+            return None
+        promo_code = str(event.payload.get("promo_code", "") or "unknown")
+        raw_val = event.payload.get("promo_value", event.payload.get("frozen_value", 0.0))
+        promo_value = float(raw_val) if isinstance(raw_val, (int, float)) else 0.0
+        raw_score = event.payload.get("risk_score")
+        risk_score = float(raw_score) if isinstance(raw_score, (int, float)) else 0.86
+        return self.correlate_promo_abuse_incident(
+            account_id=account_id,
+            promo_code=promo_code,
+            promo_value=promo_value,
+            risk_score=risk_score,
+            tenant_id=event.tenant_id,
+            source_event_id=event.event_id,
+            source_event_type=event.event_type.value,
+            reference_time=reference_time,
+        )
+
+    def correlate_promo_abuse_incident(
+        self,
+        *,
+        account_id: str,
+        promo_code: str = "unknown",
+        promo_value: float = 0.0,
+        risk_score: float = 0.86,
+        tenant_id: str = "default",
+        source_event_id: str | None = None,
+        source_event_type: str = "manual",
+        reference_time: datetime | None = None,
+    ) -> BridgeDispatchRecord:
+        """Correlate promo/loyalty abuse with Orchestrator, wallet freeze, and SOAR."""
+        now = reference_time or datetime.now(UTC)
+        action = BridgeRuleAction.CORRELATE_PROMO_ABUSE_RING
+        with self._lock:
+            if not self.policy.enabled:
+                skipped = BridgeDispatchRecord(
+                    entity_id=account_id,
+                    tenant_id=tenant_id,
+                    action=action,
+                    status=BridgeDispatchStatus.SKIPPED_DISABLED,
+                    source_event_id=source_event_id,
+                    source_event_type=source_event_type,
+                    detail="Automation bridge is currently paused/disabled",
+                    dispatched_at=now.isoformat(),
+                )
+                self.store.save_dispatch(skipped)
+                self._emit_bridge_event(skipped)
+                return skipped
+
+            if self.store.is_in_cooldown(
+                tenant_id=tenant_id,
+                entity_id=account_id,
+                action=action,
+                cooldown_seconds=self.policy.cooldown_seconds,
+                reference_time=now,
+            ):
+                cooled = BridgeDispatchRecord(
+                    entity_id=account_id,
+                    tenant_id=tenant_id,
+                    action=action,
+                    status=BridgeDispatchStatus.SKIPPED_COOLDOWN,
+                    source_event_id=source_event_id,
+                    source_event_type=source_event_type,
+                    detail=(
+                        f"Account '{account_id}' is within {self.policy.cooldown_seconds}s cooldown"
+                    ),
+                    dispatched_at=now.isoformat(),
+                )
+                self.store.save_dispatch(cooled)
+                self._emit_bridge_event(cooled)
+                return cooled
+
+            self._reentrancy_depth += 1
+            try:
+                orch_sig_id: str | None = None
+                wallet_freeze_id: str | None = None
+                patterns: list[CrossSignalPattern] = []
+                soar_exec_id: str | None = None
+                effective_score = max(0.0, min(1.0, float(risk_score)))
+
+                if self.policy.auto_forward_promo_abuse_signals and self.orchestrator is not None:
+                    pa_sig = DomainRiskSignal(
+                        entity_id=account_id,
+                        domain=RiskDomain.PROMO_ABUSE,
+                        score=effective_score,
+                        tenant_id=tenant_id,
+                        reason_codes=[f"promo_abuse:{promo_code}"],
+                        metadata={"promo_code": promo_code, "promo_value": float(promo_value)},
+                    )
+                    self.orchestrator.ingest_signal(pa_sig)
+                    orch_sig_id = pa_sig.signal_id
+                    fp_sig = DomainRiskSignal(
+                        entity_id=account_id,
+                        domain=RiskDomain.FIRST_PARTY,
+                        score=round(effective_score * 0.85, 4),
+                        tenant_id=tenant_id,
+                        reason_codes=["promo_abuse_first_party_ring_correlation"],
+                        metadata={"promo_code": promo_code},
+                    )
+                    self.orchestrator.ingest_signal(fp_sig)
+
+                if self.policy.auto_freeze_promo_wallets and self.promo_abuse_engine is not None:
+                    existing_freeze = self.promo_abuse_engine.store.find_active_freeze(
+                        account_id=account_id,
+                        tenant_id=tenant_id,
+                    )
+                    if existing_freeze is not None:
+                        wallet_freeze_id = existing_freeze.freeze_id
+                    else:
+                        freeze = LoyaltyWalletFreeze(
+                            account_id=account_id,
+                            event_id=source_event_id or f"ab_{uuid4().hex[:12]}",
+                            frozen_value=max(0.0, float(promo_value)),
+                            reason=(
+                                f"Bridge wallet freeze for promo/loyalty abuse "
+                                f"(code={promo_code}, score={effective_score:.2f})"
+                            ),
+                            tenant_id=tenant_id,
+                        )
+                        self.promo_abuse_engine.store.record_freeze(freeze)
+                        wallet_freeze_id = freeze.freeze_id
+
+                risk_level = (
+                    UnifiedRiskLevel.CRITICAL if effective_score >= 0.85 else UnifiedRiskLevel.HIGH
+                )
+                if self.orchestrator is not None and self.policy.auto_forward_promo_abuse_signals:
+                    unified = self.orchestrator.evaluate_entity(
+                        account_id,
+                        tenant_id=tenant_id,
+                        reference_time=now,
+                    )
+                    patterns = list(unified.patterns_detected)
+                    effective_score = max(effective_score, unified.composite_score)
+                    risk_level = unified.risk_level
+
+                min_rank = _RISK_ORDER[UnifiedRiskLevel(self.policy.min_soar_risk_level)]
+                if (
+                    self.policy.auto_trigger_soar
+                    and self.soar_engine is not None
+                    and _RISK_ORDER[risk_level] >= min_rank
+                ):
+                    soar_assessment = UnifiedRiskAssessment(
+                        assessment_id=source_event_id or f"ora_{uuid4().hex[:12]}",
+                        entity_id=account_id,
+                        tenant_id=tenant_id,
+                        composite_score=effective_score,
+                        risk_level=risk_level,
+                        action=OrchestratorAction.BLOCK_AND_ESCALATE,
+                        patterns_detected=patterns
+                        or [CrossSignalPattern.PROMO_ABUSE_TO_FIRST_PARTY_RING],
+                    )
+                    soar_rec = self.soar_engine.execute_for_assessment(
+                        soar_assessment,
+                        reference_time=now,
+                    )
+                    soar_exec_id = soar_rec.execution_id
+
+                self.store.record_cooldown(
+                    tenant_id=tenant_id,
+                    entity_id=account_id,
+                    action=action,
+                    reference_time=now,
+                )
+                record = BridgeDispatchRecord(
+                    entity_id=account_id,
+                    tenant_id=tenant_id,
+                    action=action,
+                    status=BridgeDispatchStatus.EXECUTED,
+                    source_event_id=source_event_id,
+                    source_event_type=source_event_type,
+                    soar_execution_id=soar_exec_id,
+                    orchestrator_signal_id=orch_sig_id,
+                    detail=(
+                        f"Promo abuse (code={promo_code}) correlated to account '{account_id}': "
+                        f"SOAR={soar_exec_id or 'none'}, freeze={wallet_freeze_id or 'none'}"
+                    ),
+                    dispatched_at=now.isoformat(),
+                    metadata={
+                        "account_id": account_id,
+                        "promo_code": promo_code,
+                        "promo_value": float(promo_value),
+                        "wallet_freeze_id": wallet_freeze_id,
                         "patterns_detected": [p.value for p in patterns],
                     },
                 )
