@@ -3466,9 +3466,9 @@ Deliver an in-process, zero-dependency **Promo, Referral & Loyalty Points Abuse 
 - `8eda5c7`..`68cc911`: Implemented `src/fraud_detection/promo_abuse.py` (`PromoEventType`, `PromoAbuseSignalType`, `PromoRiskLevel`, `PromoDefenseAction`, `WalletFreezeStatus`, `PromoActivityEvent`, `PromoAbuseSignal`, `LoyaltyWalletFreeze`, `PromoAbuseAssessment`, `CouponFarmingAnalyzer`, `ReferralRingAnalyzer`, `LoyaltyLiquidationAnalyzer`, `PromoAbuseStore`, `PromoAbuseDefenseEngine`), registered `PROMO_ABUSE_*` and `LOYALTY_WALLET_*` events in `events.py`, added `/v1/promo-abuse/*` REST endpoints and Prometheus counters in `api.py`, added `promo-abuse-evaluate`, `promo-abuse-freeze-resolve`, and `promo-abuse-summary` CLI commands in `cli.py`, added unit/API/CLI tests (`tests/test_promo_abuse.py`, `tests/test_api.py`, `tests/test_cli.py`), documented architecture and usage in `ARCHITECTURE.md` and `README.md`, and verified full local CI (`1298 passed`, `97.28%` total branch coverage, `build` + `twine check` passed) and 100% green remote GitHub Actions CI (run `47012211426`).
 
 
-## Phase 62 — Promo/Loyalty Abuse ↔ First-Party & SOAR Cross-Engine Automation Bridge Integration (In Progress)
+## Phase 62 — Promo/Loyalty Abuse ↔ First-Party & SOAR Cross-Engine Automation Bridge Integration (Done)
 
-Status: In Progress.
+Status: Done.
 
 ### Objective
 
@@ -3519,6 +3519,9 @@ Connect `PromoAbuseDefenseEngine` (Phase 61) with `UnifiedRiskOrchestrator` (Pha
 - Task 4: Wire `promo_abuse_engine` into `CrossEngineAutomationBridge`, add `POST /v1/automation/correlate-promo-abuse`, policy flags, and Prometheus counter in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
 - Task 5: Add `automation-correlate-promo-abuse` CLI command and `automation-summary` correlation output in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
 - Task 6: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`) and verify Completion Gate with 100% Green CI.
+
+### Micro-Commits
+- `5d8bcc9`..`191b5b3`: Added `RiskDomain.PROMO_ABUSE` and `CrossSignalPattern.PROMO_ABUSE_TO_FIRST_PARTY_RING` in `risk_orchestrator.py`, extended `CrossEngineAutomationBridge` (`BridgeRuleAction.CORRELATE_PROMO_ABUSE_RING`, `BridgePolicy` promo-abuse toggles, `correlate_promo_abuse_incident`, `PROMO_ABUSE_DETECTED` / `LOYALTY_WALLET_FROZEN` EventBus handlers, `promo_abuse_correlations_count`), wired `promo_abuse_engine` into `CrossEngineAutomationBridge` in `api.py` with `POST /v1/automation/correlate-promo-abuse` and `fraud_automation_bridge_promo_abuse_correlations_total`, added `automation-correlate-promo-abuse` CLI command and fixed cold-start `PromoAbuseDefenseEngine` wiring in `cli.py`, documented architecture and usage, and verified full local CI (`1302 passed`, `97.29%` total branch coverage, `build` + `twine check` passed) and 100% green remote GitHub Actions CI (run `47233768686`).
 
 
 ## Contributing to the roadmap
