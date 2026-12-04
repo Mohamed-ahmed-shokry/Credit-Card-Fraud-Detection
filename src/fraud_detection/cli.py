@@ -11927,6 +11927,7 @@ def _load_automation_state(
                 wallet_engine=wallet,
                 mule_engine=mule,
                 card_testing_engine=card_testing,
+                promo_abuse_engine=PromoAbuseDefenseEngine(),
             ),
             store,
         )
