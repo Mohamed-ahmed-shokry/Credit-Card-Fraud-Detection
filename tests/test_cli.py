@@ -12023,3 +12023,84 @@ def test_promo_abuse_cli_error_branches(tmp_path: Path) -> None:
     nondict = tmp_path / "nondict_pa.json"
     nondict.write_text("[]", encoding="utf-8")
     assert runner.invoke(app, ["promo-abuse-summary", "-s", str(nondict)]).exit_code == 2
+
+
+def test_automation_correlate_promo_abuse_cli(tmp_path: Path) -> None:
+    """Validate automation-correlate-promo-abuse CLI command and summary counter."""
+    store_file = tmp_path / "auto_pa.json"
+
+    tbl = runner.invoke(
+        app,
+        [
+            "automation-correlate-promo-abuse",
+            "--account",
+            "acct-pa-cli-1",
+            "--code",
+            "WELCOME50",
+            "--value",
+            "50.0",
+            "--score",
+            "0.91",
+            "-s",
+            str(store_file),
+            "-f",
+            "table",
+        ],
+    )
+    assert tbl.exit_code == 0, tbl.output
+    assert "correlate_promo_abuse_ring" in tbl.stdout
+    assert "promo_abuse_to_first_party_ring" in tbl.stdout
+
+    js = runner.invoke(
+        app,
+        [
+            "automation-correlate-promo-abuse",
+            "--account",
+            "acct-pa-cli-2",
+            "--code",
+            "REF75",
+            "--value",
+            "75.0",
+            "-s",
+            str(store_file),
+            "-f",
+            "json",
+        ],
+    )
+    assert js.exit_code == 0, js.output
+    data = json.loads(js.stdout)
+    assert data["status"] == "executed"
+    assert data["soar_execution_id"] is not None
+    assert data["metadata"]["wallet_freeze_id"] is not None
+
+    sum_tbl = runner.invoke(app, ["automation-summary", "-s", str(store_file), "-f", "table"])
+    assert sum_tbl.exit_code == 0, sum_tbl.output
+    assert "Promo Abuse Corr.:" in sum_tbl.stdout
+
+    bad_score = runner.invoke(
+        app,
+        [
+            "automation-correlate-promo-abuse",
+            "--account",
+            "a1",
+            "--score",
+            "1.5",
+            "-s",
+            str(store_file),
+        ],
+    )
+    assert bad_score.exit_code == 2
+
+    bad_val = runner.invoke(
+        app,
+        [
+            "automation-correlate-promo-abuse",
+            "--account",
+            "a1",
+            "--value",
+            "-5.0",
+            "-s",
+            str(store_file),
+        ],
+    )
+    assert bad_val.exit_code == 2
