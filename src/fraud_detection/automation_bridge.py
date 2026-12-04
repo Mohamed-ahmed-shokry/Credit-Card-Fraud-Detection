@@ -62,6 +62,7 @@ class BridgeRuleAction(StrEnum):
     FULL_CONTAINMENT_CASCADE = "full_containment_cascade"
     CORRELATE_APP_SCAM_MULE = "correlate_app_scam_mule"
     CORRELATE_CARD_TESTING_MERCHANT = "correlate_card_testing_merchant"
+    CORRELATE_PROMO_ABUSE_RING = "correlate_promo_abuse_ring"
 
 
 class BridgeDispatchStatus(StrEnum):
@@ -85,6 +86,8 @@ class BridgePolicy:
     auto_correlate_mule_beneficiaries: bool = True
     auto_forward_card_testing_signals: bool = True
     auto_protect_merchant_gateways: bool = True
+    auto_forward_promo_abuse_signals: bool = True
+    auto_freeze_promo_wallets: bool = True
     min_soar_risk_level: UnifiedRiskLevel | str = UnifiedRiskLevel.HIGH
     cooldown_seconds: int = 300
 
@@ -103,6 +106,8 @@ class BridgePolicy:
             "auto_correlate_mule_beneficiaries": self.auto_correlate_mule_beneficiaries,
             "auto_forward_card_testing_signals": self.auto_forward_card_testing_signals,
             "auto_protect_merchant_gateways": self.auto_protect_merchant_gateways,
+            "auto_forward_promo_abuse_signals": self.auto_forward_promo_abuse_signals,
+            "auto_freeze_promo_wallets": self.auto_freeze_promo_wallets,
             "min_soar_risk_level": UnifiedRiskLevel(self.min_soar_risk_level).value,
             "cooldown_seconds": self.cooldown_seconds,
         }
@@ -124,6 +129,10 @@ class BridgePolicy:
             auto_protect_merchant_gateways=bool(
                 payload.get("auto_protect_merchant_gateways", True)
             ),
+            auto_forward_promo_abuse_signals=bool(
+                payload.get("auto_forward_promo_abuse_signals", True)
+            ),
+            auto_freeze_promo_wallets=bool(payload.get("auto_freeze_promo_wallets", True)),
             min_soar_risk_level=UnifiedRiskLevel(
                 str(payload.get("min_soar_risk_level", "high")).lower()
             ),
@@ -301,12 +310,19 @@ class AutomationBridgeStore:
                 if BridgeRuleAction(rec.action) is BridgeRuleAction.CORRELATE_CARD_TESTING_MERCHANT
                 and BridgeDispatchStatus(rec.status) is BridgeDispatchStatus.EXECUTED
             )
+            promo_abuse_correlations = sum(
+                1
+                for rec in self._dispatches.values()
+                if BridgeRuleAction(rec.action) is BridgeRuleAction.CORRELATE_PROMO_ABUSE_RING
+                and BridgeDispatchStatus(rec.status) is BridgeDispatchStatus.EXECUTED
+            )
             return {
                 "dispatch_count": len(self._dispatches),
                 "soar_triggered_count": soar_triggered,
                 "tokens_suspended_count": tokens_suspended,
                 "app_scam_correlations_count": app_scam_correlations,
                 "card_testing_correlations_count": card_testing_correlations,
+                "promo_abuse_correlations_count": promo_abuse_correlations,
                 "by_status": by_status,
                 "by_action": by_action,
             }
