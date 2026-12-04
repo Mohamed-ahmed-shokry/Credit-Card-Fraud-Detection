@@ -1113,6 +1113,23 @@ flowchart LR
 - **Store, EventBus, API & CLI**: `PromoAbuseStore` maintains thread-safe activity, assessment, and wallet-freeze ledgers with capacity eviction and JSON persistence; `PromoAbuseDefenseEngine` escalates `HIGH`/`CRITICAL` abuse to `CaseManager` and emits `PROMO_ABUSE_EVALUATED`, `PROMO_ABUSE_DETECTED`, `LOYALTY_WALLET_FROZEN`, and `LOYALTY_WALLET_RESOLVED`; FastAPI exposes `/v1/promo-abuse/*` endpoints and Prometheus counters (`fraud_promo_abuse_evaluations_total`, `fraud_promo_abuse_signals_total`, `fraud_promo_abuse_freezes_total`); Typer CLI exposes `promo-abuse-evaluate`, `promo-abuse-freeze-resolve`, and `promo-abuse-summary`.
 
 
+## Phase 62 — Promo/Loyalty Abuse ↔ First-Party & SOAR Cross-Engine Automation Bridge Integration
+
+Phase 62 connects `PromoAbuseDefenseEngine` (Phase 61) into `CrossEngineAutomationBridge` (Phase 56), `UnifiedRiskOrchestrator` (Phase 53), and `SoarEngine` (Phase 54) over `EventBus` so confirmed promo/referral farming rings and loyalty wallet freezes automatically correlate into compound `PROMO_ABUSE_TO_FIRST_PARTY_RING` risk assessments, protective wallet freezes, and reversible SOAR containment.
+
+```mermaid
+flowchart LR
+    PA["PromoAbuseDefenseEngine\n(Phase 61)"] -->|"PROMO_ABUSE_DETECTED\nLOYALTY_WALLET_FROZEN"| Bus["EventBus"]
+    Bus --> Bridge["CrossEngineAutomationBridge\n(Cooldown + Zero-Recursion Guard)"]
+    Bridge -->|"Ensure Protective\nLoyaltyWalletFreeze"| PA
+    Bridge -->|"Ingest PROMO_ABUSE + FIRST_PARTY\nDomainRiskSignals"| Orch["UnifiedRiskOrchestrator\n(PROMO_ABUSE_TO_FIRST_PARTY_RING)"]
+    Bridge -->|"Execute Containment Playbook"| Soar["SoarEngine\n(Phase 54)"]
+```
+
+- **Orchestrator & Bridge Extensions**: `RiskDomain.PROMO_ABUSE` and `CrossSignalPattern.PROMO_ABUSE_TO_FIRST_PARTY_RING` detect compound promo-abuse-to-first-party rings; `CrossEngineAutomationBridge.correlate_promo_abuse_incident(...)` and `BridgePolicy` flags (`auto_forward_promo_abuse_signals`, `auto_freeze_promo_wallets`) enforce per-account cooldowns and re-entrancy guards.
+- **API, Metrics & CLI**: FastAPI exposes `POST /v1/automation/correlate-promo-abuse` and `fraud_automation_bridge_promo_abuse_correlations_total`; Typer CLI exposes `automation-correlate-promo-abuse` and surfaces `Promo Abuse Corr.` in `automation-summary`.
+
+
 ## Extension guidance
 
 
