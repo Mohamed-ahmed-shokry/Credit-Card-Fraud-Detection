@@ -10070,6 +10070,17 @@ def create_app(
             )
             if ct_corr_c is not None:
                 ct_corr_c.labels(tenant_id=record.tenant_id).inc()
+        if (
+            BridgeRuleAction(record.action) is BridgeRuleAction.CORRELATE_PROMO_ABUSE_RING
+            and BridgeDispatchStatus(record.status) is BridgeDispatchStatus.EXECUTED
+        ):
+            pa_corr_c = getattr(
+                request.app.state,
+                "automation_bridge_promo_abuse_correlations_counter",
+                None,
+            )
+            if pa_corr_c is not None:
+                pa_corr_c.labels(tenant_id=record.tenant_id).inc()
 
     @application.get(
         "/v1/automation/status",
@@ -10203,6 +10214,36 @@ def create_app(
             risk_score=payload.risk_score,
             tenant_id=payload.tenant_id,
             source_event_type="api.manual_card_testing_correlation",
+        )
+        _record_automation_metrics(request, record)
+        return _automation_dispatch_to_response(record)
+
+    @application.post(
+        "/v1/automation/correlate-promo-abuse",
+        response_model=AutomationDispatchResponse,
+        responses={500: {"description": "Automation bridge not initialized."}},
+        tags=["automation_bridge"],
+    )
+    async def automation_correlate_promo_abuse_endpoint(
+        payload: AutomationPromoAbuseCorrelateRequest,
+        request: Request,
+    ) -> AutomationDispatchResponse | JSONResponse:
+        """Correlate promo/loyalty abuse with wallet freeze, Orchestrator, and SOAR."""
+        bridge: CrossEngineAutomationBridge | None = getattr(
+            request.app.state, "automation_bridge", None
+        )
+        if bridge is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Automation bridge not initialized."},
+            )
+        record = bridge.correlate_promo_abuse_incident(
+            account_id=payload.account_id,
+            promo_code=payload.promo_code,
+            promo_value=payload.promo_value,
+            risk_score=payload.risk_score,
+            tenant_id=payload.tenant_id,
+            source_event_type="api.manual_promo_abuse_correlation",
         )
         _record_automation_metrics(request, record)
         return _automation_dispatch_to_response(record)
