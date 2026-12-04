@@ -29,6 +29,12 @@ from fraud_detection.card_testing import (
 from fraud_detection.cases import CaseManager
 from fraud_detection.events import EventBus, EventType, FraudDomainEvent
 from fraud_detection.mule_detection import MuleDetectionEngine
+from fraud_detection.promo_abuse import (
+    LoyaltyWalletFreeze,
+    PromoAbuseDefenseEngine,
+    PromoActivityEvent,
+    PromoEventType,
+)
 from fraud_detection.risk_orchestrator import (
     CrossSignalPattern,
     DomainRiskSignal,
@@ -570,3 +576,124 @@ def test_card_testing_to_merchant_gateway_and_soar_live_correlation() -> None:
     assert bare_ct.status is BridgeDispatchStatus.EXECUTED
     assert bare_ct.soar_execution_id is None
     assert bare_ct.metadata["merchant_throttle_id"] is None
+
+
+def test_promo_abuse_to_first_party_bridge_correlation_and_event_bus() -> None:
+    """Validate Phase 62 Promo Abuse <-> Orchestrator <-> SOAR bridge correlation."""
+    bus = EventBus()
+    case_mgr = CaseManager()
+    orch = UnifiedRiskOrchestrator(case_manager=case_mgr, event_bus=bus)
+    soar = SoarEngine(case_manager=case_mgr, event_bus=bus)
+    promo_engine = PromoAbuseDefenseEngine(case_manager=case_mgr, event_bus=bus)
+
+    bridge = CrossEngineAutomationBridge(
+        event_bus=bus,
+        orchestrator=orch,
+        soar_engine=soar,
+        promo_abuse_engine=promo_engine,
+        policy=BridgePolicy(cooldown_seconds=300),
+    )
+    assert bridge.attach() is True
+
+    # 1. Self-referral claim triggers PROMO_ABUSE_DETECTED & LOYALTY_WALLET_FROZEN -> auto-correlate
+    assessment = promo_engine.evaluate_activity(
+        PromoActivityEvent(
+            account_id="acct_promo_bridge_1",
+            event_type=PromoEventType.REFERRAL_CLAIM,
+            promo_value=80.0,
+            promo_code="REF80",
+            referrer_account_id="acct_promo_bridge_1",
+            tenant_id="t_pa",
+        )
+    )
+    assert assessment.freeze_id is not None
+
+    executed = bridge.store.list_dispatches(
+        action=BridgeRuleAction.CORRELATE_PROMO_ABUSE_RING,
+        status=BridgeDispatchStatus.EXECUTED,
+    )
+    assert len(executed) == 1
+    rec = executed[0]
+    assert rec.entity_id == "acct_promo_bridge_1"
+    assert rec.soar_execution_id is not None
+    assert rec.metadata["wallet_freeze_id"] == assessment.freeze_id
+    assert (
+        CrossSignalPattern.PROMO_ABUSE_TO_FIRST_PARTY_RING.value
+        in rec.metadata["patterns_detected"]
+    )
+    assert bridge.store.summary()["promo_abuse_correlations_count"] == 1
+
+    # 2. Second correlation within cooldown -> SKIPPED_COOLDOWN
+    cooled = bridge.correlate_promo_abuse_incident(
+        account_id="acct_promo_bridge_1",
+        promo_code="REF80",
+        promo_value=80.0,
+        tenant_id="t_pa",
+    )
+    assert cooled.status is BridgeDispatchStatus.SKIPPED_COOLDOWN
+
+    # 3. Direct correlation on new account creates a protective wallet freeze
+    bridge.update_policy(BridgePolicy(cooldown_seconds=0))
+    created_rec = bridge.correlate_promo_abuse_incident(
+        account_id="acct_promo_new_2",
+        promo_code="WELCOME50",
+        promo_value=50.0,
+        risk_score=0.90,
+        tenant_id="t_pa",
+    )
+    assert created_rec.status is BridgeDispatchStatus.EXECUTED
+    assert created_rec.metadata["wallet_freeze_id"] is not None
+    # Reuses existing active freeze on repeat correlation
+    reused = bridge.correlate_promo_abuse_incident(
+        account_id="acct_promo_new_2",
+        promo_code="WELCOME50",
+        promo_value=50.0,
+        tenant_id="t_pa",
+    )
+    assert reused.metadata["wallet_freeze_id"] == created_rec.metadata["wallet_freeze_id"]
+
+    # 4. LOYALTY_WALLET_FROZEN event resolves account_id; missing account_id ignored
+    frz_evt = FraudDomainEvent(
+        event_type=EventType.LOYALTY_WALLET_FROZEN,
+        tenant_id="t_pa",
+        payload=LoyaltyWalletFreeze(
+            account_id="acct_freeze_evt",
+            event_id="pa_evt_1",
+            frozen_value=40.0,
+            reason="manual",
+            tenant_id="t_pa",
+        ).to_dict(),
+    )
+    evt_rec = bridge.handle_event(frz_evt)
+    assert evt_rec is not None
+    assert evt_rec.entity_id == "acct_freeze_evt"
+
+    assert (
+        bridge.handle_event(
+            FraudDomainEvent(
+                event_type=EventType.PROMO_ABUSE_DETECTED,
+                payload={"promo_code": "MISSING_ACCT"},
+            )
+        )
+        is None
+    )
+
+    # 5. Paused bridge -> SKIPPED_DISABLED & policy round-trip
+    bridge.pause()
+    paused = bridge.correlate_promo_abuse_incident(account_id="acct_paused")
+    assert paused.status is BridgeDispatchStatus.SKIPPED_DISABLED
+    bridge.resume()
+
+    pol = BridgePolicy.from_dict(
+        {
+            "auto_forward_promo_abuse_signals": False,
+            "auto_freeze_promo_wallets": False,
+            "cooldown_seconds": 0,
+        }
+    )
+    assert pol.to_dict()["auto_freeze_promo_wallets"] is False
+    bare = CrossEngineAutomationBridge(policy=pol)
+    bare_pa = bare.correlate_promo_abuse_incident(account_id="acct_bare", risk_score=0.75)
+    assert bare_pa.status is BridgeDispatchStatus.EXECUTED
+    assert bare_pa.soar_execution_id is None
+    assert bare_pa.metadata["wallet_freeze_id"] is None
