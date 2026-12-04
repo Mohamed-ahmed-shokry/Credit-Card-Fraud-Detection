@@ -7,8 +7,8 @@
 
 ## Task Status
 - [x] Task 1: Define Phase 62 roadmap & initialize `docs/PROGRESS.md`.
-- [ ] Task 2: Add `RiskDomain.PROMO_ABUSE` and `CrossSignalPattern.PROMO_ABUSE_TO_FIRST_PARTY_RING` in `src/fraud_detection/risk_orchestrator.py` + unit tests in `tests/test_risk_orchestrator.py`.
-- [ ] Task 3: Extend `BridgeRuleAction`, `BridgePolicy`, `AutomationBridgeStore`, and `CrossEngineAutomationBridge` in `src/fraud_detection/automation_bridge.py` for Promo Abuse ↔ Orchestrator ↔ SOAR correlation + unit tests in `tests/test_automation_bridge.py`.
+- [x] Task 2: Add `RiskDomain.PROMO_ABUSE` and `CrossSignalPattern.PROMO_ABUSE_TO_FIRST_PARTY_RING` in `src/fraud_detection/risk_orchestrator.py` + unit tests in `tests/test_risk_orchestrator.py`.
+- [x] Task 3: Extend `BridgeRuleAction`, `BridgePolicy`, `AutomationBridgeStore`, and `CrossEngineAutomationBridge` in `src/fraud_detection/automation_bridge.py` for Promo Abuse ↔ Orchestrator ↔ SOAR correlation + unit tests in `tests/test_automation_bridge.py`.
 - [ ] Task 4: Wire `promo_abuse_engine` into `CrossEngineAutomationBridge`, add `POST /v1/automation/correlate-promo-abuse`, policy flags, and Prometheus counter in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
 - [ ] Task 5: Add `automation-correlate-promo-abuse` CLI command and `automation-summary` correlation output in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
 - [ ] Task 6: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`) and verify Completion Gate with 100% Green CI.
@@ -16,8 +16,8 @@
 ## Acceptance Criteria Status
 | Criterion | Status | Evidence |
 |-----------|--------|----------|
-| AC-1 (Orchestrator Domain & Pattern) | PENDING | — |
-| AC-2 (Automation Bridge Correlation & EventBus) | PENDING | — |
+| AC-1 (Orchestrator Domain & Pattern) | PASSED | `RiskDomain.PROMO_ABUSE` and `CrossSignalPattern.PROMO_ABUSE_TO_FIRST_PARTY_RING` verified in `tests/test_risk_orchestrator.py` (10 passed, 99% coverage) |
+| AC-2 (Automation Bridge Correlation & EventBus) | PASSED | `CrossEngineAutomationBridge.correlate_promo_abuse_incident` and `PROMO_ABUSE_DETECTED` / `LOYALTY_WALLET_FROZEN` EventBus cascade verified in `tests/test_automation_bridge.py` (505 stmts, 0 missed, 99.54% combined coverage) |
 | AC-3 (REST API & Metrics) | PENDING | — |
 | AC-4 (CLI Workflows) | PENDING | — |
 | AC-5 (All CI-Parity Checks & Remote CI Green) | PENDING | — |
