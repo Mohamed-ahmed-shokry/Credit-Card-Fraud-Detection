@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 import pytest
 
 from fraud_detection.bnpl_fraud import (
@@ -12,8 +14,11 @@ from fraud_detection.bnpl_fraud import (
     BnplRiskLevel,
     BnplRiskSignal,
     BnplSignalType,
+    FirstPaymentDefaultAnalyzer,
     InstallmentHoldStatus,
     InstallmentPlanHold,
+    LoanStackingAnalyzer,
+    ResalableGoodsAnalyzer,
     _parse_iso,
 )
 
@@ -88,3 +93,107 @@ def test_bnpl_domain_models_validation_and_roundtrip() -> None:
     assert ass2.risk_level is BnplRiskLevel.HIGH
     assert ass2.action is BnplDefenseAction.HOLD_INSTALLMENT_PLAN
     assert len(ass2.signals) == 1
+
+
+def test_bnpl_analyzers_detect_all_five_signal_types() -> None:
+    now = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)
+    old_ts = (now - timedelta(days=3)).isoformat()
+    recent_ts = (now - timedelta(hours=1)).isoformat()
+
+    stacker = LoanStackingAnalyzer(min_distinct_merchants=3, limit_utilization_ratio=0.85)
+    history = [
+        BnplApplicationEvent(
+            borrower_id="b_stack",
+            merchant_id="m_1",
+            principal_amount=500.0,
+            credit_limit=1200.0,
+            timestamp=recent_ts,
+        ),
+        BnplApplicationEvent(
+            borrower_id="b_stack",
+            merchant_id="m_2",
+            principal_amount=400.0,
+            credit_limit=1200.0,
+            timestamp=recent_ts,
+        ),
+        BnplApplicationEvent(
+            borrower_id="b_stack",
+            merchant_id="m_old",
+            principal_amount=300.0,
+            credit_limit=1200.0,
+            timestamp=old_ts,
+        ),
+    ]
+    cur = BnplApplicationEvent(
+        borrower_id="b_stack",
+        merchant_id="m_3",
+        principal_amount=300.0,
+        credit_limit=1200.0,
+        timestamp=now.isoformat(),
+    )
+    stack_sigs = stacker.analyze(cur, history, reference_time=now)
+    types = {s.signal_type for s in stack_sigs}
+    assert BnplSignalType.CROSS_MERCHANT_LOAN_STACKING in types
+    assert BnplSignalType.DEBT_TO_LIMIT_VELOCITY_SPIKE in types
+
+    fpd = FirstPaymentDefaultAnalyzer(min_ring_borrowers=3)
+    ring_hist = [
+        BnplApplicationEvent(
+            borrower_id="b_ring_1",
+            merchant_id="m_1",
+            principal_amount=200.0,
+            device_id="dev_ring",
+            timestamp=recent_ts,
+        ),
+        BnplApplicationEvent(
+            borrower_id="b_ring_2",
+            merchant_id="m_2",
+            principal_amount=200.0,
+            device_id="dev_ring",
+            timestamp=recent_ts,
+        ),
+        BnplApplicationEvent(
+            borrower_id="b_other_tenant",
+            merchant_id="m_2",
+            principal_amount=200.0,
+            device_id="dev_ring",
+            tenant_id="other",
+            timestamp=recent_ts,
+        ),
+        BnplApplicationEvent(
+            borrower_id="b_old_ring",
+            merchant_id="m_2",
+            principal_amount=200.0,
+            device_id="dev_ring",
+            timestamp=old_ts,
+        ),
+    ]
+    ring_cur = BnplApplicationEvent(
+        borrower_id="b_ring_3",
+        merchant_id="m_3",
+        principal_amount=250.0,
+        device_id="dev_ring",
+        prior_fpd_flag=True,
+        timestamp=now.isoformat(),
+    )
+    fpd_sigs = fpd.analyze(ring_cur, ring_hist, fpd_identifiers={"dev_ring"}, reference_time=now)
+    fpd_types = {s.signal_type for s in fpd_sigs}
+    assert BnplSignalType.PRIOR_FIRST_PAYMENT_DEFAULT in fpd_types
+    assert BnplSignalType.SYNTHETIC_FPD_RING in fpd_types
+
+    # Clean event without device/IP/card produces no FPD signals
+    clean = BnplApplicationEvent(borrower_id="b_clean", merchant_id="m_1", principal_amount=50.0)
+    assert fpd.analyze(clean, [], fpd_identifiers=set(), reference_time=now) == []
+
+    resale = ResalableGoodsAnalyzer(high_ticket_amount=500.0, new_account_max_hours=72.0)
+    burst = BnplApplicationEvent(
+        borrower_id="b_new",
+        merchant_id="m_lux",
+        principal_amount=950.0,
+        merchant_category="luxury",
+        account_age_hours=6.0,
+    )
+    resale_sigs = resale.analyze(burst)
+    assert len(resale_sigs) == 1
+    assert resale_sigs[0].signal_type is BnplSignalType.HIGH_TICKET_RESALABLE_BURST
+    assert resale.analyze(clean) == []
