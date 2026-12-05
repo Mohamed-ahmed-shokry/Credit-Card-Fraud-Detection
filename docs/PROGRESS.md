@@ -12,7 +12,7 @@
 - [x] Task 4: Implement `BnplFraudStore` and `BnplFraudDefenseEngine` (scoring, installment holds, resolution, `CaseManager` escalation) + unit tests.
 - [x] Task 5: Register `BNPL_APPLICATION_EVALUATED`, `BNPL_ABUSE_DETECTED`, `BNPL_PLAN_HELD`, and `BNPL_HOLD_RESOLVED` events in `src/fraud_detection/events.py` and wire `EventBus` into `BnplFraudDefenseEngine` + tests.
 - [x] Task 6: Wire `BnplFraudDefenseEngine` into `create_app`, add `/v1/bnpl/*` REST endpoints and Prometheus counters in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
-- [ ] Task 7: Add `bnpl-evaluate`, `bnpl-hold-resolve`, and `bnpl-summary` CLI commands in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
+- [x] Task 7: Add `bnpl-evaluate`, `bnpl-hold-resolve`, and `bnpl-summary` CLI commands in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
 - [ ] Task 8: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`) and verify Completion Gate with 100% Green CI.
 
 ## Acceptance Criteria Status
@@ -23,7 +23,7 @@
 | AC-3 (Store, Installment Holds & Defense Engine) | PASSED | `BnplFraudStore` and `BnplFraudDefenseEngine` achieved `98.57%` branch coverage (393 stmts) across eviction, FPD markers, holds, resolution, and `CaseManager` escalation |
 | AC-4 (EventBus Streaming) | PASSED | `BNPL_APPLICATION_EVALUATED`, `BNPL_ABUSE_DETECTED`, `BNPL_PLAN_HELD`, and `BNPL_HOLD_RESOLVED` registered in `events.py` and verified live in `tests/test_bnpl_fraud.py` |
 | AC-5 (REST API & Metrics) | PASSED | `/v1/bnpl/*` endpoints and Prometheus counters (`fraud_bnpl_evaluations_total`, `fraud_bnpl_signals_total`, `fraud_bnpl_holds_total`) verified in `tests/test_api.py` (2 passed) |
-| AC-6 (CLI Workflows) | PENDING | — |
+| AC-6 (CLI Workflows) | PASSED | `bnpl-evaluate`, `bnpl-hold-resolve`, and `bnpl-summary` verified in `tests/test_cli.py` (2 passed) and live `fraud-detect.exe` E2E run (`bph_*` hold resolved) |
 | AC-7 (All CI-Parity Checks & Remote CI Green) | PENDING | — |
 
 ## CI & Validation Log
