@@ -239,6 +239,14 @@ from fraud_detection.pipeline import (
     replay_audit_log_through_pipeline,
     simulate_pipeline_chaos,
 )
+from fraud_detection.promo_abuse import (
+    PromoAbuseDefenseEngine,
+    PromoAbuseStore,
+    PromoActivityEvent,
+    PromoDefenseAction,
+    PromoEventType,
+    PromoRiskLevel,
+)
 from fraud_detection.recalibration import (
     CalibrationDiagnostics,
     CalibrationStrategy,
@@ -12388,6 +12396,138 @@ def card_testing_summary(
         typer.echo("Card-Testing Defense Summary:")
         typer.echo(f"  Assessments: {summary_data['total_assessments']}")
         typer.echo(f"  Throttles:   {summary_data['total_throttles']}")
+        for level_key, cnt in summary_data["by_risk_level"].items():
+            typer.echo(f"    {level_key:16s}: {cnt}")
+    else:
+        typer.echo(json.dumps(summary_data, indent=2))
+
+
+def _load_promo_abuse_state(store_file: Path) -> tuple[PromoAbuseDefenseEngine, PromoAbuseStore]:
+    if store_file.exists():
+        try:
+            raw = json.loads(store_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            _abort(f"Failed to read promo-abuse store '{store_file}': {exc}")
+        if not isinstance(raw, dict):
+            _abort(f"Promo-abuse store '{store_file}' must contain a JSON object.")
+        store = PromoAbuseStore.load(store_file)
+    else:
+        store = PromoAbuseStore()
+    return PromoAbuseDefenseEngine(store=store), store
+
+
+@app.command("promo-abuse-evaluate")
+def promo_abuse_evaluate(
+    account_id: Annotated[str, typer.Option("--account", help="Account identifier.")],
+    event_type: Annotated[
+        PromoEventType, typer.Option("--event-type", help="Promo/loyalty event type.")
+    ] = PromoEventType.COUPON_REDEMPTION,
+    promo_value: Annotated[float, typer.Option("--value", help="Promo or loyalty value.")] = 25.0,
+    promo_code: Annotated[str, typer.Option("--code", help="Promo/coupon code.")] = "",
+    referrer_account_id: Annotated[
+        str | None, typer.Option("--referrer", help="Optional referrer account identifier.")
+    ] = None,
+    device_id: Annotated[str, typer.Option("--device", help="Device identifier.")] = "",
+    ip_address: Annotated[str, typer.Option("--ip", help="Client IP address.")] = "",
+    email_domain: Annotated[str, typer.Option("--email-domain", help="Email domain.")] = "",
+    account_age_hours: Annotated[
+        float, typer.Option("--account-age-hours", help="Account age in hours.")
+    ] = 720.0,
+    tenant_id: Annotated[
+        str, typer.Option("--tenant", "-t", help="Tenant identifier.")
+    ] = "default",
+    store_file: Annotated[
+        Path,
+        typer.Option("--store-file", "-s", help="Path to promo-abuse state JSON file."),
+    ] = Path("promo_abuse_store.json"),
+    output_format: Annotated[
+        str, typer.Option("--format", "-f", help="Output format (table or json).")
+    ] = "table",
+) -> None:
+    """Evaluate a promo, referral, or loyalty burn event for abuse risk."""
+    engine, store = _load_promo_abuse_state(store_file)
+    try:
+        event = PromoActivityEvent(
+            account_id=account_id,
+            event_type=event_type,
+            promo_value=promo_value,
+            promo_code=promo_code,
+            referrer_account_id=referrer_account_id,
+            device_id=device_id,
+            ip_address=ip_address,
+            email_domain=email_domain,
+            account_age_hours=account_age_hours,
+            tenant_id=tenant_id,
+        )
+    except ValueError as exc:
+        _abort(str(exc))
+    assessment = engine.evaluate_activity(event)
+    store.save(store_file)
+    if output_format.lower() == "table":
+        typer.echo(f"Promo Abuse Assessment {assessment.assessment_id}:")
+        typer.echo(f"  Risk Score: {assessment.risk_score:.4f}")
+        typer.echo(f"  Risk Level: {PromoRiskLevel(assessment.risk_level).value}")
+        typer.echo(f"  Action:     {PromoDefenseAction(assessment.action).value}")
+        if assessment.freeze_id:
+            typer.echo(f"  Freeze ID:  {assessment.freeze_id}")
+    else:
+        typer.echo(json.dumps(assessment.to_dict(), indent=2))
+
+
+@app.command("promo-abuse-freeze-resolve")
+def promo_abuse_freeze_resolve(
+    freeze_id: Annotated[str, typer.Option("--freeze-id", help="Loyalty wallet freeze ID.")],
+    outcome: Annotated[
+        str,
+        typer.Option(
+            "--outcome", help="Resolution outcome (released or confirmed_abuse_forfeited)."
+        ),
+    ],
+    note: Annotated[str, typer.Option("--note", help="Audit note.")] = "",
+    store_file: Annotated[
+        Path,
+        typer.Option("--store-file", "-s", help="Path to promo-abuse state JSON file."),
+    ] = Path("promo_abuse_store.json"),
+    output_format: Annotated[
+        str, typer.Option("--format", "-f", help="Output format (table or json).")
+    ] = "table",
+) -> None:
+    """Resolve an active loyalty wallet freeze."""
+    engine, store = _load_promo_abuse_state(store_file)
+    try:
+        freeze = engine.resolve_freeze(freeze_id, outcome=outcome, note=note)
+    except (KeyError, ValueError) as exc:
+        _abort(str(exc))
+    store.save(store_file)
+    if output_format.lower() == "table":
+        typer.echo(f"Loyalty Wallet Freeze {freeze.freeze_id}: {freeze.status}")
+        if freeze.resolution_note:
+            typer.echo(f"  Note: {freeze.resolution_note}")
+    else:
+        typer.echo(json.dumps(freeze.to_dict(), indent=2))
+
+
+@app.command("promo-abuse-summary")
+def promo_abuse_summary(
+    tenant_id: Annotated[
+        str | None, typer.Option("--tenant", "-t", help="Optional tenant filter.")
+    ] = None,
+    store_file: Annotated[
+        Path,
+        typer.Option("--store-file", "-s", help="Path to promo-abuse state JSON file."),
+    ] = Path("promo_abuse_store.json"),
+    output_format: Annotated[
+        str, typer.Option("--format", "-f", help="Output format (table or json).")
+    ] = "table",
+) -> None:
+    """Display summary metrics of promo/loyalty abuse evaluations and wallet freezes."""
+    _, store = _load_promo_abuse_state(store_file)
+    summary_data = store.summary(tenant_id=tenant_id)
+    if output_format.lower() == "table":
+        typer.echo("Promo & Loyalty Abuse Defense Summary:")
+        typer.echo(f"  Assessments:     {summary_data['total_assessments']}")
+        typer.echo(f"  Wallet Freezes:  {summary_data['total_freezes']}")
+        typer.echo(f"  Protected Value: {summary_data['protected_promo_value']:.2f}")
         for level_key, cnt in summary_data["by_risk_level"].items():
             typer.echo(f"    {level_key:16s}: {cnt}")
     else:

@@ -11810,3 +11810,216 @@ def test_automation_correlate_card_testing_cli(tmp_path: Path) -> None:
         ],
     )
     assert bad_score.exit_code == 2
+
+
+def test_promo_abuse_cli_workflows(tmp_path: Path) -> None:
+    """Validate promo-abuse-evaluate, promo-abuse-freeze-resolve, and promo-abuse-summary."""
+    store_file = tmp_path / "promo_abuse.json"
+
+    res_tbl = runner.invoke(
+        app,
+        [
+            "promo-abuse-evaluate",
+            "--account",
+            "acct-pa-1",
+            "--event-type",
+            "coupon_redemption",
+            "--value",
+            "15.0",
+            "--code",
+            "WELCOME15",
+            "--device",
+            "dev-pa-1",
+            "--ip",
+            "198.51.100.20",
+            "-s",
+            str(store_file),
+            "-f",
+            "table",
+        ],
+    )
+    assert res_tbl.exit_code == 0, res_tbl.output
+    assert "Promo Abuse Assessment " in res_tbl.stdout
+    assert "Risk Score:" in res_tbl.stdout
+
+    # Trigger wallet freeze in table mode (covers Freeze ID: branch)
+    res_tbl_freeze = runner.invoke(
+        app,
+        [
+            "promo-abuse-evaluate",
+            "--account",
+            "acct-pa-ring-tbl",
+            "--event-type",
+            "referral_claim",
+            "--value",
+            "75.0",
+            "--referrer",
+            "acct-pa-ring-tbl",
+            "--device",
+            "dev-ring-tbl",
+            "-s",
+            str(store_file),
+            "-f",
+            "table",
+        ],
+    )
+    assert res_tbl_freeze.exit_code == 0, res_tbl_freeze.output
+    assert "Freeze ID:" in res_tbl_freeze.stdout
+
+    # Trigger wallet freeze in json mode via self-referral
+    res_freeze = runner.invoke(
+        app,
+        [
+            "promo-abuse-evaluate",
+            "--account",
+            "acct-pa-ring",
+            "--event-type",
+            "referral_claim",
+            "--value",
+            "75.0",
+            "--referrer",
+            "acct-pa-ring",
+            "--device",
+            "dev-ring-1",
+            "-s",
+            str(store_file),
+            "-f",
+            "json",
+        ],
+    )
+    assert res_freeze.exit_code == 0, res_freeze.output
+    freeze_data = json.loads(res_freeze.stdout)
+    assert freeze_data["freeze_id"] is not None
+    freeze_id = freeze_data["freeze_id"]
+
+    # Resolve wallet freeze in table mode (with note)
+    res_resolve = runner.invoke(
+        app,
+        [
+            "promo-abuse-freeze-resolve",
+            "--freeze-id",
+            freeze_id,
+            "--outcome",
+            "confirmed_abuse_forfeited",
+            "--note",
+            "confirmed self-referral",
+            "-s",
+            str(store_file),
+            "-f",
+            "table",
+        ],
+    )
+    assert res_resolve.exit_code == 0, res_resolve.output
+    assert "confirmed_abuse_forfeited" in res_resolve.stdout
+    assert "Note: confirmed self-referral" in res_resolve.stdout
+
+    # Trigger a third freeze to test JSON resolution output
+    res_freeze2 = runner.invoke(
+        app,
+        [
+            "promo-abuse-evaluate",
+            "--account",
+            "acct-pa-ring-2",
+            "--event-type",
+            "referral_claim",
+            "--value",
+            "60.0",
+            "--referrer",
+            "acct-pa-ring-2",
+            "-s",
+            str(store_file),
+            "-f",
+            "json",
+        ],
+    )
+    assert res_freeze2.exit_code == 0, res_freeze2.output
+    freeze_id2 = json.loads(res_freeze2.stdout)["freeze_id"]
+    assert freeze_id2 is not None
+
+    res_resolve_json = runner.invoke(
+        app,
+        [
+            "promo-abuse-freeze-resolve",
+            "--freeze-id",
+            freeze_id2,
+            "--outcome",
+            "released",
+            "-s",
+            str(store_file),
+            "-f",
+            "json",
+        ],
+    )
+    assert res_resolve_json.exit_code == 0, res_resolve_json.output
+    assert json.loads(res_resolve_json.stdout)["status"] == "released"
+
+    # Summary in table and JSON formats
+    sum_tbl = runner.invoke(app, ["promo-abuse-summary", "-s", str(store_file), "-f", "table"])
+    assert sum_tbl.exit_code == 0, sum_tbl.output
+    assert "Promo & Loyalty Abuse Defense Summary:" in sum_tbl.stdout
+    assert "Assessments:" in sum_tbl.stdout
+
+    sum_json = runner.invoke(app, ["promo-abuse-summary", "-s", str(store_file), "-f", "json"])
+    assert sum_json.exit_code == 0, sum_json.output
+    sdata = json.loads(sum_json.stdout)
+    assert sdata["total_assessments"] == 4
+    assert sdata["total_freezes"] == 3
+
+
+def test_promo_abuse_cli_error_branches(tmp_path: Path) -> None:
+    """Validate error handling for promo-abuse-* CLI commands."""
+    store_file = tmp_path / "pa_err.json"
+
+    bad_val = runner.invoke(
+        app,
+        [
+            "promo-abuse-evaluate",
+            "--account",
+            "a1",
+            "--event-type",
+            "coupon_redemption",
+            "--value",
+            "0",
+            "-s",
+            str(store_file),
+        ],
+    )
+    assert bad_val.exit_code == 2
+
+    bad_type = runner.invoke(
+        app,
+        [
+            "promo-abuse-evaluate",
+            "--account",
+            "a1",
+            "--event-type",
+            "unknown_type",
+            "--value",
+            "10",
+            "-s",
+            str(store_file),
+        ],
+    )
+    assert bad_type.exit_code == 2
+
+    missing_freeze = runner.invoke(
+        app,
+        [
+            "promo-abuse-freeze-resolve",
+            "--freeze-id",
+            "frz_missing",
+            "--outcome",
+            "released",
+            "-s",
+            str(store_file),
+        ],
+    )
+    assert missing_freeze.exit_code == 2
+
+    bad_store = tmp_path / "bad_pa.json"
+    bad_store.write_text("{invalid", encoding="utf-8")
+    assert runner.invoke(app, ["promo-abuse-summary", "-s", str(bad_store)]).exit_code == 2
+
+    nondict = tmp_path / "nondict_pa.json"
+    nondict.write_text("[]", encoding="utf-8")
+    assert runner.invoke(app, ["promo-abuse-summary", "-s", str(nondict)]).exit_code == 2

@@ -2422,6 +2422,38 @@ FastAPI & EventBus Card-Testing ↔ Merchant Correlation additions:
 - `POST /v1/automation/policy`: Supports `auto_forward_card_testing_signals` and `auto_protect_merchant_gateways` toggles.
 - Prometheus metric: `fraud_automation_bridge_card_testing_correlations_total`.
 
+### Promo, Referral & Loyalty Points Abuse Defense (Phase 61)
+
+```bash
+# Evaluate a promo, referral, or loyalty points redemption event
+fraud-detect promo-abuse-evaluate \
+  --account acct_promo_1 \
+  --event-type referral_claim \
+  --value 75.0 \
+  --referrer acct_promo_1 \
+  --device dev_farm_1 \
+  --format table
+
+# Resolve an active loyalty wallet freeze (released or confirmed_abuse_forfeited)
+fraud-detect promo-abuse-freeze-resolve \
+  --freeze-id lwf_1234567890ab \
+  --outcome confirmed_abuse_forfeited \
+  --note "Confirmed self-referral ring" \
+  --format table
+
+# View promo/loyalty abuse defense summary
+fraud-detect promo-abuse-summary --format table
+```
+
+FastAPI Promo, Referral & Loyalty Abuse Defense REST endpoints:
+- `POST /v1/promo-abuse/evaluate`: Evaluate a promo/coupon redemption, referral claim, or loyalty burn event and automatically freeze wallets on high/critical risk.
+- `GET /v1/promo-abuse/assessments`: List promo-abuse risk assessments with optional `?tenant_id=` and `?risk_level=` filters.
+- `GET /v1/promo-abuse/assessments/{assessment_id}`: Retrieve a specific promo-abuse assessment and its triggered signals.
+- `GET /v1/promo-abuse/freezes`: List active or resolved loyalty wallet freezes.
+- `POST /v1/promo-abuse/freezes/{freeze_id}/resolve`: Resolve an active wallet freeze (`released` or `confirmed_abuse_forfeited`) with an audit note.
+- `GET /v1/promo-abuse/metrics`: Inspect operational promo-abuse counts, protected value, and wallet freeze statuses.
+- Prometheus metrics: `fraud_promo_abuse_evaluations_total`, `fraud_promo_abuse_signals_total`, `fraud_promo_abuse_freezes_total`.
+
 ## Reference label-delay analysis
 
 
