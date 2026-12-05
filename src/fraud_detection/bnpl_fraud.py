@@ -9,8 +9,11 @@ and streams domain lifecycle events to ``EventBus``.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Any
+from uuid import uuid4
 
 
 def _utc_now_iso() -> str:
@@ -72,3 +75,87 @@ class InstallmentHoldStatus(StrEnum):
     ACTIVE = "active"
     RELEASED = "released"
     CONFIRMED_FPD_CANCELLED = "confirmed_fpd_cancelled"
+
+
+@dataclass(slots=True)
+class BnplApplicationEvent:
+    """Single BNPL installment checkout or financing application event."""
+
+    borrower_id: str
+    merchant_id: str
+    principal_amount: float
+    plan_type: BnplPlanType | str = BnplPlanType.PAY_IN_4
+    installment_count: int = 4
+    merchant_category: str = "general"
+    device_id: str = ""
+    ip_address: str = ""
+    card_hash: str = ""
+    account_age_hours: float = 720.0
+    credit_limit: float = 1500.0
+    prior_fpd_flag: bool = False
+    tenant_id: str = "default"
+    event_id: str = field(default_factory=lambda: f"bnpl_{uuid4().hex[:12]}")
+    timestamp: str = field(default_factory=_utc_now_iso)
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.borrower_id = self.borrower_id.strip()
+        if not self.borrower_id:
+            raise ValueError("borrower_id must not be empty")
+        self.merchant_id = self.merchant_id.strip()
+        if not self.merchant_id:
+            raise ValueError("merchant_id must not be empty")
+        self.principal_amount = float(self.principal_amount)
+        if self.principal_amount <= 0.0:
+            raise ValueError("principal_amount must be positive")
+        if not isinstance(self.plan_type, BnplPlanType):
+            self.plan_type = BnplPlanType(str(self.plan_type).lower())
+        self.installment_count = max(1, int(self.installment_count))
+        self.merchant_category = self.merchant_category.strip().lower() or "general"
+        self.device_id = self.device_id.strip()
+        self.ip_address = self.ip_address.strip()
+        self.card_hash = self.card_hash.strip()
+        self.account_age_hours = max(0.0, float(self.account_age_hours))
+        self.credit_limit = max(1.0, float(self.credit_limit))
+        self.tenant_id = self.tenant_id.strip() or "default"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "event_id": self.event_id,
+            "borrower_id": self.borrower_id,
+            "merchant_id": self.merchant_id,
+            "principal_amount": round(self.principal_amount, 2),
+            "plan_type": BnplPlanType(self.plan_type).value,
+            "installment_count": self.installment_count,
+            "merchant_category": self.merchant_category,
+            "device_id": self.device_id,
+            "ip_address": self.ip_address,
+            "card_hash": self.card_hash,
+            "account_age_hours": self.account_age_hours,
+            "credit_limit": round(self.credit_limit, 2),
+            "prior_fpd_flag": self.prior_fpd_flag,
+            "tenant_id": self.tenant_id,
+            "timestamp": self.timestamp,
+            "metadata": dict(self.metadata),
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> BnplApplicationEvent:
+        return cls(
+            event_id=str(payload.get("event_id") or f"bnpl_{uuid4().hex[:12]}"),
+            borrower_id=str(payload["borrower_id"]),
+            merchant_id=str(payload["merchant_id"]),
+            principal_amount=float(payload["principal_amount"]),
+            plan_type=BnplPlanType(str(payload.get("plan_type", "pay_in_4")).lower()),
+            installment_count=int(payload.get("installment_count", 4)),
+            merchant_category=str(payload.get("merchant_category", "general")),
+            device_id=str(payload.get("device_id", "")),
+            ip_address=str(payload.get("ip_address", "")),
+            card_hash=str(payload.get("card_hash", "")),
+            account_age_hours=float(payload.get("account_age_hours", 720.0)),
+            credit_limit=float(payload.get("credit_limit", 1500.0)),
+            prior_fpd_flag=bool(payload.get("prior_fpd_flag", False)),
+            tenant_id=str(payload.get("tenant_id") or "default"),
+            timestamp=str(payload.get("timestamp") or _utc_now_iso()),
+            metadata=dict(payload.get("metadata", {})),
+        )
