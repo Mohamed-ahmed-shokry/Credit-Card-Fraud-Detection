@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -10,6 +11,8 @@ from fraud_detection.bnpl_fraud import (
     BnplApplicationEvent,
     BnplAssessment,
     BnplDefenseAction,
+    BnplFraudDefenseEngine,
+    BnplFraudStore,
     BnplPlanType,
     BnplRiskLevel,
     BnplRiskSignal,
@@ -21,6 +24,8 @@ from fraud_detection.bnpl_fraud import (
     ResalableGoodsAnalyzer,
     _parse_iso,
 )
+from fraud_detection.cases import CaseManager
+from fraud_detection.events import EventBus, EventType
 
 
 def test_bnpl_domain_models_validation_and_roundtrip() -> None:
@@ -197,3 +202,148 @@ def test_bnpl_analyzers_detect_all_five_signal_types() -> None:
     assert len(resale_sigs) == 1
     assert resale_sigs[0].signal_type is BnplSignalType.HIGH_TICKET_RESALABLE_BURST
     assert resale.analyze(clean) == []
+
+
+def test_bnpl_store_eviction_persistence_and_filters(tmp_path: Path) -> None:
+    store = BnplFraudStore(max_records=2)
+    for i in range(3):
+        ev = BnplApplicationEvent(
+            borrower_id=f"b_{i}",
+            merchant_id=f"m_{i}",
+            principal_amount=100.0 + i,
+            tenant_id="t1" if i < 2 else "t2",
+        )
+        store.record_event(ev)
+        ass = BnplAssessment(
+            event_id=ev.event_id,
+            borrower_id=ev.borrower_id,
+            merchant_id=ev.merchant_id,
+            plan_type=BnplPlanType.PAY_IN_4,
+            principal_amount=ev.principal_amount,
+            risk_score=0.8 if i == 2 else 0.1,
+            risk_level=BnplRiskLevel.HIGH if i == 2 else BnplRiskLevel.LOW,
+            action=(
+                BnplDefenseAction.HOLD_INSTALLMENT_PLAN if i == 2 else BnplDefenseAction.APPROVE
+            ),
+            tenant_id=ev.tenant_id,
+        )
+        store.record_assessment(ass)
+        hold = InstallmentPlanHold(
+            borrower_id=ev.borrower_id,
+            merchant_id=ev.merchant_id,
+            event_id=ev.event_id,
+            principal_amount=ev.principal_amount,
+            reason="test",
+            tenant_id=ev.tenant_id,
+        )
+        store.record_hold(hold)
+    store.mark_first_payment_default("b_fpd")
+    store.mark_first_payment_default("   ")
+
+    assert len(store.recent_events()) == 2
+    assert len(store.list_assessments(limit=10)) == 2
+    assert len(store.list_assessments(tenant_id="t2", risk_level=BnplRiskLevel.HIGH)) == 1
+    assert len(store.list_holds(tenant_id="t2", status=InstallmentHoldStatus.ACTIVE)) == 1
+    assert "b_fpd" in store.fpd_identifiers()
+
+    target = tmp_path / "bnpl_store.json"
+    store.save(target)
+    reloaded = BnplFraudStore.load(target)
+    assert reloaded.summary()["total_assessments"] == 2
+    assert reloaded.summary()["fpd_markers_count"] == 1
+    assert BnplFraudStore.load(tmp_path / "missing.json").summary()["total_assessments"] == 0
+
+
+def test_bnpl_defense_engine_holds_cases_and_event_bus() -> None:
+    bus = EventBus()
+    case_mgr = CaseManager()
+    seen: list[EventType] = []
+    bus.subscribe(lambda ev: seen.append(ev.event_type))
+
+    engine = BnplFraudDefenseEngine(case_manager=case_mgr, event_bus=bus)
+
+    # 1. Low-risk application -> APPROVE
+    low = engine.evaluate_application(
+        BnplApplicationEvent(
+            borrower_id="b_good",
+            merchant_id="m_1",
+            principal_amount=120.0,
+            credit_limit=2000.0,
+            tenant_id="t_bnpl",
+        )
+    )
+    assert low.risk_level is BnplRiskLevel.LOW
+    assert low.action is BnplDefenseAction.APPROVE
+    assert low.hold_id is None
+    assert low.case_id is None
+
+    # 2. High-risk resalable goods burst on new account -> HOLD_INSTALLMENT_PLAN + Case
+    high = engine.evaluate_application(
+        BnplApplicationEvent(
+            borrower_id="b_high",
+            merchant_id="m_elec",
+            principal_amount=750.0,
+            merchant_category="electronics",
+            account_age_hours=4.0,
+            credit_limit=2000.0,
+            tenant_id="t_bnpl",
+        )
+    )
+    assert high.risk_level is BnplRiskLevel.HIGH
+    assert high.action is BnplDefenseAction.HOLD_INSTALLMENT_PLAN
+    assert high.hold_id is not None
+    assert high.case_id is not None
+
+    # 3. Resolve hold as CONFIRMED_FPD_CANCELLED -> marks borrower FPD
+    resolved = engine.resolve_hold(
+        high.hold_id,
+        outcome=InstallmentHoldStatus.CONFIRMED_FPD_CANCELLED,
+        note="Confirmed first-payment default",
+    )
+    assert resolved.status is InstallmentHoldStatus.CONFIRMED_FPD_CANCELLED
+    assert "b_high" in engine.store.fpd_identifiers()
+
+    # 4. Repeat application from b_high -> PRIOR_FIRST_PAYMENT_DEFAULT -> CRITICAL / DECLINE
+    crit = engine.evaluate_application(
+        BnplApplicationEvent(
+            borrower_id="b_high",
+            merchant_id="m_other",
+            principal_amount=200.0,
+            tenant_id="t_bnpl",
+        )
+    )
+    assert crit.risk_level is BnplRiskLevel.CRITICAL
+    assert crit.action is BnplDefenseAction.DECLINE_AND_ESCALATE
+    assert crit.hold_id is not None
+
+    # Release the second hold
+    rel2 = engine.resolve_hold(crit.hold_id, outcome="released", note="manual override")
+    assert rel2.status is InstallmentHoldStatus.RELEASED
+
+    # Verify EventBus lifecycle events
+    assert EventType.BNPL_APPLICATION_EVALUATED in seen
+    assert EventType.BNPL_ABUSE_DETECTED in seen
+    assert EventType.BNPL_PLAN_HELD in seen
+    assert EventType.BNPL_HOLD_RESOLVED in seen
+
+    # Verify medium routing branches directly
+    assert engine.route_risk_and_action(0.50, []) == (
+        BnplRiskLevel.MEDIUM,
+        BnplDefenseAction.STEP_UP_INCOME_VERIFICATION,
+    )
+    assert engine.route_risk_and_action(0.30, []) == (
+        BnplRiskLevel.MEDIUM,
+        BnplDefenseAction.REQUIRE_HIGHER_DOWN_PAYMENT,
+    )
+
+    # Error branches on resolve_hold
+    with pytest.raises(ValueError, match="Resolution outcome"):
+        engine.resolve_hold(high.hold_id, outcome="active")
+    with pytest.raises(KeyError, match="not found"):
+        engine.resolve_hold("bph_missing", outcome="released")
+
+    # Summary checks
+    summary = engine.store.summary(tenant_id="t_bnpl")
+    assert summary["total_assessments"] == 3
+    assert summary["total_holds"] == 2
+    assert summary["protected_principal_amount"] == 950.0
