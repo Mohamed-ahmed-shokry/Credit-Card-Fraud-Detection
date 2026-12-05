@@ -94,6 +94,13 @@ from fraud_detection.automation_bridge import (
     BridgeRuleAction,
     CrossEngineAutomationBridge,
 )
+from fraud_detection.bnpl_fraud import (
+    BnplAssessment,
+    BnplFraudDefenseEngine,
+    BnplPlanType,
+    InstallmentHoldStatus,
+    InstallmentPlanHold,
+)
 from fraud_detection.card_testing import (
     AuthOutcome,
     AuthProbeEvent,
@@ -222,13 +229,6 @@ from fraud_detection.pipeline import (
     optimize_counterfactual_pipeline,
     replay_audit_log_through_pipeline,
     simulate_pipeline_chaos,
-)
-from fraud_detection.bnpl_fraud import (
-    BnplAssessment,
-    BnplFraudDefenseEngine,
-    BnplPlanType,
-    InstallmentHoldStatus,
-    InstallmentPlanHold,
 )
 from fraud_detection.promo_abuse import (
     LoyaltyWalletFreeze,
