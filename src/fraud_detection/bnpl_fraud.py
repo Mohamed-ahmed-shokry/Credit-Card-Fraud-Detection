@@ -18,6 +18,9 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from fraud_detection.cases import CaseManager, CasePriority
+from fraud_detection.events import EventBus, EventType, FraudDomainEvent
+
 
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
@@ -697,3 +700,194 @@ class BnplFraudStore:
         if not source.exists():
             return cls()
         return cls.from_dict(json.loads(source.read_text(encoding="utf-8")))
+
+
+class BnplFraudDefenseEngine:
+    """Orchestrates BNPL stacking/FPD detection, holds, CaseManager escalation, and EventBus."""
+
+    def __init__(
+        self,
+        *,
+        store: BnplFraudStore | None = None,
+        case_manager: CaseManager | None = None,
+        event_bus: EventBus | None = None,
+        stacking_analyzer: LoanStackingAnalyzer | None = None,
+        fpd_analyzer: FirstPaymentDefaultAnalyzer | None = None,
+        resale_analyzer: ResalableGoodsAnalyzer | None = None,
+    ) -> None:
+        self.store = store or BnplFraudStore()
+        self.case_manager = case_manager
+        self.event_bus = event_bus
+        self.stacking_analyzer = stacking_analyzer or LoanStackingAnalyzer()
+        self.fpd_analyzer = fpd_analyzer or FirstPaymentDefaultAnalyzer()
+        self.resale_analyzer = resale_analyzer or ResalableGoodsAnalyzer()
+
+    @staticmethod
+    def _combine_scores(signals: list[BnplRiskSignal]) -> float:
+        if not signals:
+            return 0.05
+        complement = 1.0
+        for sig in signals:
+            complement *= 1.0 - _clamp(sig.severity)
+        return round(_clamp(1.0 - complement), 4)
+
+    @staticmethod
+    def _route_risk_and_action(
+        risk_score: float,
+        signals: list[BnplRiskSignal],
+    ) -> tuple[BnplRiskLevel, BnplDefenseAction]:
+        signal_types = {s.signal_type for s in signals}
+        if risk_score >= 0.85 or BnplSignalType.PRIOR_FIRST_PAYMENT_DEFAULT in signal_types:
+            return BnplRiskLevel.CRITICAL, BnplDefenseAction.DECLINE_AND_ESCALATE
+        if risk_score >= 0.65:
+            return BnplRiskLevel.HIGH, BnplDefenseAction.HOLD_INSTALLMENT_PLAN
+        if risk_score >= 0.45:
+            return BnplRiskLevel.MEDIUM, BnplDefenseAction.STEP_UP_INCOME_VERIFICATION
+        if risk_score >= 0.25:
+            return BnplRiskLevel.MEDIUM, BnplDefenseAction.REQUIRE_HIGHER_DOWN_PAYMENT
+        return BnplRiskLevel.LOW, BnplDefenseAction.APPROVE
+
+    def _publish(
+        self,
+        event_type: EventType,
+        *,
+        tenant_id: str,
+        payload: dict[str, Any],
+    ) -> None:
+        if self.event_bus is not None:
+            self.event_bus.publish(
+                FraudDomainEvent(
+                    event_type=event_type,
+                    tenant_id=tenant_id,
+                    payload=payload,
+                )
+            )
+
+    def evaluate_application(
+        self,
+        event: BnplApplicationEvent,
+        *,
+        reference_time: datetime | None = None,
+    ) -> BnplAssessment:
+        now = reference_time or _parse_iso(event.timestamp)
+        history = self.store.recent_events(tenant_id=event.tenant_id)
+
+        signals: list[BnplRiskSignal] = []
+        signals.extend(self.stacking_analyzer.analyze(event, history, reference_time=now))
+        signals.extend(
+            self.fpd_analyzer.analyze(
+                event,
+                history,
+                fpd_identifiers=self.store.fpd_identifiers(),
+                reference_time=now,
+            )
+        )
+        signals.extend(self.resale_analyzer.analyze(event))
+
+        risk_score = self._combine_scores(signals)
+        risk_level, action = self._route_risk_and_action(risk_score, signals)
+
+        hold_id: str | None = None
+        if action in {
+            BnplDefenseAction.HOLD_INSTALLMENT_PLAN,
+            BnplDefenseAction.DECLINE_AND_ESCALATE,
+        }:
+            hold = InstallmentPlanHold(
+                borrower_id=event.borrower_id,
+                merchant_id=event.merchant_id,
+                event_id=event.event_id,
+                principal_amount=event.principal_amount,
+                reason="; ".join(s.detail for s in signals) or "High BNPL stacking/FPD risk",
+                tenant_id=event.tenant_id,
+            )
+            self.store.record_hold(hold)
+            hold_id = hold.hold_id
+            self._publish(
+                EventType.BNPL_PLAN_HELD,
+                tenant_id=event.tenant_id,
+                payload=hold.to_dict(),
+            )
+
+        case_id: str | None = None
+        if self.case_manager is not None and risk_level in {
+            BnplRiskLevel.HIGH,
+            BnplRiskLevel.CRITICAL,
+        }:
+            priority = (
+                CasePriority.CRITICAL if risk_level is BnplRiskLevel.CRITICAL else CasePriority.HIGH
+            )
+            case = self.case_manager.create_case(
+                transaction_id=f"bnpl:{event.event_id}",
+                amount=event.principal_amount,
+                fraud_score=risk_score,
+                priority=priority,
+                tenant_id=event.tenant_id,
+                metadata={
+                    "source": "bnpl_fraud_defense_engine",
+                    "borrower_id": event.borrower_id,
+                    "merchant_id": event.merchant_id,
+                    "plan_type": BnplPlanType(event.plan_type).value,
+                    "hold_id": hold_id,
+                    "signals": [BnplSignalType(s.signal_type).value for s in signals],
+                },
+            )
+            case_id = case.case_id
+
+        assessment = BnplAssessment(
+            event_id=event.event_id,
+            borrower_id=event.borrower_id,
+            merchant_id=event.merchant_id,
+            plan_type=event.plan_type,
+            principal_amount=event.principal_amount,
+            risk_score=risk_score,
+            risk_level=risk_level,
+            action=action,
+            signals=signals,
+            hold_id=hold_id,
+            case_id=case_id,
+            tenant_id=event.tenant_id,
+            metadata={
+                "merchant_category": event.merchant_category,
+                "installment_count": event.installment_count,
+            },
+        )
+        self.store.record_event(event)
+        self.store.record_assessment(assessment)
+
+        self._publish(
+            EventType.BNPL_APPLICATION_EVALUATED,
+            tenant_id=event.tenant_id,
+            payload=assessment.to_dict(),
+        )
+        if risk_level in {BnplRiskLevel.HIGH, BnplRiskLevel.CRITICAL}:
+            self._publish(
+                EventType.BNPL_ABUSE_DETECTED,
+                tenant_id=event.tenant_id,
+                payload=assessment.to_dict(),
+            )
+        return assessment
+
+    def resolve_hold(
+        self,
+        hold_id: str,
+        *,
+        outcome: InstallmentHoldStatus | str,
+        note: str = "",
+    ) -> InstallmentPlanHold:
+        target = InstallmentHoldStatus(str(outcome).lower())
+        if target is InstallmentHoldStatus.ACTIVE:
+            raise ValueError("Resolution outcome must be 'released' or 'confirmed_fpd_cancelled'")
+        hold = self.store.get_hold(hold_id)
+        if hold is None:
+            raise KeyError(f"Installment plan hold '{hold_id}' not found")
+        hold.status = target
+        hold.resolved_at = _utc_now_iso()
+        hold.resolution_note = note.strip()
+        if target is InstallmentHoldStatus.CONFIRMED_FPD_CANCELLED:
+            self.store.mark_first_payment_default(hold.borrower_id)
+        self._publish(
+            EventType.BNPL_HOLD_RESOLVED,
+            tenant_id=hold.tenant_id,
+            payload=hold.to_dict(),
+        )
+        return hold
