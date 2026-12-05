@@ -3524,9 +3524,9 @@ Connect `PromoAbuseDefenseEngine` (Phase 61) with `UnifiedRiskOrchestrator` (Pha
 - `5d8bcc9`..`191b5b3`: Added `RiskDomain.PROMO_ABUSE` and `CrossSignalPattern.PROMO_ABUSE_TO_FIRST_PARTY_RING` in `risk_orchestrator.py`, extended `CrossEngineAutomationBridge` (`BridgeRuleAction.CORRELATE_PROMO_ABUSE_RING`, `BridgePolicy` promo-abuse toggles, `correlate_promo_abuse_incident`, `PROMO_ABUSE_DETECTED` / `LOYALTY_WALLET_FROZEN` EventBus handlers, `promo_abuse_correlations_count`), wired `promo_abuse_engine` into `CrossEngineAutomationBridge` in `api.py` with `POST /v1/automation/correlate-promo-abuse` and `fraud_automation_bridge_promo_abuse_correlations_total`, added `automation-correlate-promo-abuse` CLI command and fixed cold-start `PromoAbuseDefenseEngine` wiring in `cli.py`, documented architecture and usage, and verified full local CI (`1302 passed`, `97.29%` total branch coverage, `build` + `twine check` passed) and 100% green remote GitHub Actions CI (run `47233768686`).
 
 
-## Phase 63 — Buy Now Pay Later (BNPL) & Installment Stacking / First-Payment Default Defense Engine (In Progress)
+## Phase 63 — Buy Now Pay Later (BNPL) & Installment Stacking / First-Payment Default Defense Engine (Done)
 
-Status: In Progress.
+Status: Done.
 
 ### Objective
 
@@ -3583,6 +3583,9 @@ Deliver an in-process, zero-dependency **Buy Now Pay Later (BNPL) & Installment 
 - Task 6: Wire `BnplFraudDefenseEngine` into `create_app`, add `/v1/bnpl/*` REST endpoints and Prometheus counters in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
 - Task 7: Add `bnpl-evaluate`, `bnpl-hold-resolve`, and `bnpl-summary` CLI commands in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
 - Task 8: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`) and verify Completion Gate with 100% Green CI.
+
+### Micro-Commits
+- `9835bfb`..`313de0b`: Implemented `src/fraud_detection/bnpl_fraud.py` (`BnplPlanType`, `BnplSignalType`, `BnplRiskLevel`, `BnplDefenseAction`, `InstallmentHoldStatus`, `BnplApplicationEvent`, `BnplRiskSignal`, `InstallmentPlanHold`, `BnplAssessment`, `LoanStackingAnalyzer`, `FirstPaymentDefaultAnalyzer`, `ResalableGoodsAnalyzer`, `BnplFraudStore`, `BnplFraudDefenseEngine`), registered `BNPL_APPLICATION_EVALUATED` / `BNPL_ABUSE_DETECTED` / `BNPL_PLAN_HELD` / `BNPL_HOLD_RESOLVED` events in `events.py`, added `/v1/bnpl/*` REST endpoints and Prometheus counters in `api.py`, added `bnpl-evaluate`, `bnpl-hold-resolve`, and `bnpl-summary` CLI commands in `cli.py`, added unit/API/CLI tests (`tests/test_bnpl_fraud.py`, `tests/test_api.py`, `tests/test_cli.py`), documented architecture and usage in `ARCHITECTURE.md` and `README.md`, and verified full local CI (`1310 passed`, `97.32%` total branch coverage, `build` + `twine check` passed) and 100% green remote GitHub Actions CI (run `47459989131`).
 
 
 ## Contributing to the roadmap
