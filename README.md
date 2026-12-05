@@ -2474,6 +2474,38 @@ FastAPI & EventBus Promo/Loyalty Abuse Bridge Correlation additions:
 - `POST /v1/automation/policy`: Supports `auto_forward_promo_abuse_signals` and `auto_freeze_promo_wallets` toggles.
 - Prometheus metric: `fraud_automation_bridge_promo_abuse_correlations_total`.
 
+### BNPL & Installment Stacking / First-Payment Default Defense (Phase 63)
+
+```bash
+# Evaluate a BNPL installment checkout application
+fraud-detect bnpl-evaluate \
+  --borrower bor_101 \
+  --merchant merch_elec_1 \
+  --amount 850.0 \
+  --category electronics \
+  --account-age-hours 5.0 \
+  --format table
+
+# Resolve an active installment plan hold (released or confirmed_fpd_cancelled)
+fraud-detect bnpl-hold-resolve \
+  --hold-id bph_1234567890ab \
+  --outcome confirmed_fpd_cancelled \
+  --note "Confirmed synthetic FPD borrower" \
+  --format table
+
+# View BNPL stacking & FPD defense summary
+fraud-detect bnpl-summary --format table
+```
+
+FastAPI BNPL & FPD Defense REST endpoints:
+- `POST /v1/bnpl/evaluate`: Evaluate a BNPL application and automatically place installment plan holds on high/critical stacking or FPD risk.
+- `GET /v1/bnpl/assessments`: List BNPL risk assessments with optional `?tenant_id=`, `?borrower_id=`, and `?risk_level=` filters.
+- `GET /v1/bnpl/assessments/{assessment_id}`: Retrieve a specific BNPL assessment and its triggered signals.
+- `GET /v1/bnpl/holds`: List active or resolved installment plan holds.
+- `POST /v1/bnpl/holds/{hold_id}/resolve`: Resolve an active hold (`released` or `confirmed_fpd_cancelled`) with an audit note and automatic FPD marker registration.
+- `GET /v1/bnpl/metrics`: Inspect operational BNPL counts, protected principal, and hold statuses.
+- Prometheus metrics: `fraud_bnpl_evaluations_total`, `fraud_bnpl_signals_total`, `fraud_bnpl_holds_total`.
+
 ## Reference label-delay analysis
 
 

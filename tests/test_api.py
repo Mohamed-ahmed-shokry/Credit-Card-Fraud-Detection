@@ -8148,3 +8148,115 @@ def test_automation_bridge_promo_abuse_correlation_api(
             json={"account_id": "acct-x", "promo_code": "X", "promo_value": 10.0},
         )
         assert err.status_code == 500
+
+
+def test_bnpl_api_end_to_end_and_metrics(api_context: tuple[Path, Any, Path]) -> None:
+    """Validate /v1/bnpl/* evaluation, holds, resolution, metrics, and Prometheus counters."""
+    _, model, _ = api_context
+    app = create_app(model=model)
+
+    with TestClient(app) as client:
+        # 1. Evaluate high-ticket electronics BNPL on fresh account -> HOLD_INSTALLMENT_PLAN
+        ev = client.post(
+            "/v1/bnpl/evaluate",
+            json={
+                "borrower_id": "bor-api-1",
+                "merchant_id": "merch-elec-1",
+                "principal_amount": 850.0,
+                "plan_type": "pay_in_4",
+                "merchant_category": "electronics",
+                "account_age_hours": 5.0,
+                "credit_limit": 2000.0,
+                "tenant_id": "tenant-bnpl",
+            },
+        )
+        assert ev.status_code == 200
+        body = ev.json()
+        assert body["risk_level"] == "high"
+        assert body["action"] == "hold_installment_plan"
+        assert body["hold_id"] is not None
+        assert body["case_id"] is not None
+        aid = body["assessment_id"]
+        hid = body["hold_id"]
+
+        # 2. Get and list assessments
+        get_a = client.get(f"/v1/bnpl/assessments/{aid}")
+        assert get_a.status_code == 200
+        assert get_a.json()["assessment_id"] == aid
+
+        list_a = client.get("/v1/bnpl/assessments?tenant_id=tenant-bnpl&risk_level=high")
+        assert list_a.status_code == 200
+        assert list_a.json()["total_count"] == 1
+
+        # 3. List and resolve installment hold
+        list_h = client.get("/v1/bnpl/holds?status=active")
+        assert list_h.status_code == 200
+        assert list_h.json()["total_count"] == 1
+
+        res = client.post(
+            f"/v1/bnpl/holds/{hid}/resolve",
+            json={
+                "outcome": "confirmed_fpd_cancelled",
+                "note": "Confirmed synthetic FPD borrower",
+            },
+        )
+        assert res.status_code == 200
+        assert res.json()["status"] == "confirmed_fpd_cancelled"
+
+        # 4. Operational metrics & Prometheus /metrics
+        met = client.get("/v1/bnpl/metrics?tenant_id=tenant-bnpl")
+        assert met.status_code == 200
+        assert met.json()["status"] == "operational"
+        assert met.json()["total_assessments"] == 1
+        assert met.json()["holds_by_status"]["confirmed_fpd_cancelled"] == 1
+
+        prom = client.get("/metrics")
+        assert prom.status_code == 200
+        assert "fraud_bnpl_evaluations_total" in prom.text
+        assert "fraud_bnpl_signals_total" in prom.text
+        assert "fraud_bnpl_holds_total" in prom.text
+
+
+def test_bnpl_api_error_branches(api_context: tuple[Path, Any, Path]) -> None:
+    """Validate 400, 404, and 500 error branches on /v1/bnpl/* endpoints."""
+    _, model, _ = api_context
+    app = create_app(model=model)
+
+    with TestClient(app) as client:
+        assert client.get("/v1/bnpl/assessments/missing").status_code == 404
+        assert (
+            client.post(
+                "/v1/bnpl/holds/missing/resolve",
+                json={"outcome": "released"},
+            ).status_code
+            == 404
+        )
+        assert (
+            client.post(
+                "/v1/bnpl/holds/any/resolve",
+                json={"outcome": "active"},
+            ).status_code
+            == 400
+        )
+
+        app.state.bnpl_engine = None
+        assert (
+            client.post(
+                "/v1/bnpl/evaluate",
+                json={"borrower_id": "b1", "merchant_id": "m1", "principal_amount": 100.0},
+            ).status_code
+            == 500
+        )
+        assert client.get("/v1/bnpl/assessments").status_code == 500
+        assert client.get("/v1/bnpl/assessments/a1").status_code == 500
+        assert client.get("/v1/bnpl/holds").status_code == 500
+        assert (
+            client.post(
+                "/v1/bnpl/holds/h1/resolve",
+                json={"outcome": "released"},
+            ).status_code
+            == 500
+        )
+        uninit = client.get("/v1/bnpl/metrics")
+        assert uninit.status_code == 200
+        assert uninit.json()["status"] == "uninitialized"

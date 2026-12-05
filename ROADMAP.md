@@ -3524,6 +3524,70 @@ Connect `PromoAbuseDefenseEngine` (Phase 61) with `UnifiedRiskOrchestrator` (Pha
 - `5d8bcc9`..`191b5b3`: Added `RiskDomain.PROMO_ABUSE` and `CrossSignalPattern.PROMO_ABUSE_TO_FIRST_PARTY_RING` in `risk_orchestrator.py`, extended `CrossEngineAutomationBridge` (`BridgeRuleAction.CORRELATE_PROMO_ABUSE_RING`, `BridgePolicy` promo-abuse toggles, `correlate_promo_abuse_incident`, `PROMO_ABUSE_DETECTED` / `LOYALTY_WALLET_FROZEN` EventBus handlers, `promo_abuse_correlations_count`), wired `promo_abuse_engine` into `CrossEngineAutomationBridge` in `api.py` with `POST /v1/automation/correlate-promo-abuse` and `fraud_automation_bridge_promo_abuse_correlations_total`, added `automation-correlate-promo-abuse` CLI command and fixed cold-start `PromoAbuseDefenseEngine` wiring in `cli.py`, documented architecture and usage, and verified full local CI (`1302 passed`, `97.29%` total branch coverage, `build` + `twine check` passed) and 100% green remote GitHub Actions CI (run `47233768686`).
 
 
+## Phase 63 — Buy Now Pay Later (BNPL) & Installment Stacking / First-Payment Default Defense Engine (Done)
+
+Status: Done.
+
+### Objective
+
+Deliver an in-process, zero-dependency **Buy Now Pay Later (BNPL) & Installment Stacking / First-Payment Default Defense Engine** (`src/fraud_detection/bnpl_fraud.py`) that detects cross-merchant loan stacking, synthetic-borrower first-payment default (FPD) rings, prior FPD history, debt-to-limit velocity spikes, and high-ticket resalable-goods bursts on new accounts, places reversible installment plan holds, escalates high-risk applications to `CaseManager`, streams lifecycle events to `EventBus`, and exposes full REST API (`/v1/bnpl/*`), Prometheus metrics, and CLI (`bnpl-*`) workflows.
+
+### Scope
+
+1. **Domain Models & Taxonomies (`src/fraud_detection/bnpl_fraud.py`)**:
+   - `BnplPlanType`, `BnplSignalType`, `BnplRiskLevel`, `BnplDefenseAction`, `InstallmentHoldStatus`.
+   - `BnplApplicationEvent`, `BnplRiskSignal`, `InstallmentPlanHold`, `BnplAssessment` with strict validation and JSON serialization/deserialization.
+2. **Specialized BNPL & FPD Analyzers**:
+   - `LoanStackingAnalyzer`: detects `CROSS_MERCHANT_LOAN_STACKING` and `DEBT_TO_LIMIT_VELOCITY_SPIKE`.
+   - `FirstPaymentDefaultAnalyzer`: detects `SYNTHETIC_FPD_RING` and `PRIOR_FIRST_PAYMENT_DEFAULT`.
+   - `ResalableGoodsAnalyzer`: detects `HIGH_TICKET_RESALABLE_BURST`.
+3. **Store & Defense Engine (`BnplFraudStore`, `BnplFraudDefenseEngine`)**:
+   - Thread-safe ledger with capacity eviction, active hold lookup and resolution (`resolve_hold`: `RELEASED` or `CONFIRMED_FPD_CANCELLED`), FPD marker registry, summary metrics (`protected_principal_amount`), and JSON persistence.
+   - Calibrated Noisy-OR scoring (`0.0`–`1.0`), deterministic action routing (`APPROVE`, `REQUIRE_HIGHER_DOWN_PAYMENT`, `STEP_UP_INCOME_VERIFICATION`, `HOLD_INSTALLMENT_PLAN`, `DECLINE_AND_ESCALATE`), `CaseManager` escalation, and `EventBus` streaming (`BNPL_APPLICATION_EVALUATED`, `BNPL_ABUSE_DETECTED`, `BNPL_PLAN_HELD`, `BNPL_HOLD_RESOLVED`).
+4. **REST API (`/v1/bnpl/*`) & Prometheus Metrics (`api.py`)**:
+   - `POST /v1/bnpl/evaluate`, `GET /v1/bnpl/assessments`, `GET /v1/bnpl/assessments/{assessment_id}`, `GET /v1/bnpl/holds`, `POST /v1/bnpl/holds/{hold_id}/resolve`, `GET /v1/bnpl/metrics`.
+   - Prometheus counters: `fraud_bnpl_evaluations_total`, `fraud_bnpl_signals_total`, `fraud_bnpl_holds_total`.
+5. **CLI Workflows (`cli.py`)**:
+   - `bnpl-evaluate`, `bnpl-hold-resolve`, `bnpl-summary` with table/JSON formatting and store persistence.
+6. **Documentation**:
+   - `ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`.
+
+### Acceptance Criteria
+
+1. **AC-1 (Domain Models & Taxonomies)**: `BnplPlanType`, `BnplSignalType`, `BnplRiskLevel`, `BnplDefenseAction`, `InstallmentHoldStatus`, `BnplApplicationEvent`, `BnplRiskSignal`, `InstallmentPlanHold`, and `BnplAssessment` serialize/deserialize cleanly with unit tests.
+2. **AC-2 (BNPL & FPD Analyzers)**: `LoanStackingAnalyzer`, `FirstPaymentDefaultAnalyzer`, and `ResalableGoodsAnalyzer` accurately detect all 5 BNPL/FPD signal types.
+3. **AC-3 (Store, Installment Holds & Defense Engine)**: `BnplFraudStore` and `BnplFraudDefenseEngine` enforce capacity eviction, JSON persistence, calibrated scoring, automatic installment holds, hold resolution, and `CaseManager` escalation.
+4. **AC-4 (EventBus Streaming)**: Lifecycle transitions emit `BNPL_APPLICATION_EVALUATED`, `BNPL_ABUSE_DETECTED`, `BNPL_PLAN_HELD`, and `BNPL_HOLD_RESOLVED` registered in `events.py`.
+5. **AC-5 (REST API & Metrics)**: `/v1/bnpl/*` endpoints and Prometheus metrics work end to end and are verified in `tests/test_api.py`.
+6. **AC-6 (CLI Workflows)**: `bnpl-evaluate`, `bnpl-hold-resolve`, and `bnpl-summary` work end to end and are verified in `tests/test_cli.py` and real CLI execution.
+7. **AC-7 (All CI-Parity Checks & Remote CI Green)**: All local CI-parity checks (`ruff format --check src tests`, `ruff check src tests`, `mypy src`, `pip_audit --skip-editable`, `pytest --cov=fraud_detection --cov-report=term-missing`, `python -m build`, `twine check dist/*`) and remote CI workflow runs pass 100%.
+
+### Validation & CI Plan
+
+- Focused unit tests: `python -m pytest tests/test_bnpl_fraud.py -v`
+- API & CLI integration tests: `python -m pytest tests/test_api.py tests/test_cli.py -k "bnpl"`
+- Full local CI parity: `ruff format --check src tests`, `ruff check src tests`, `mypy src`, `pip_audit --skip-editable`, `pytest --cov=fraud_detection --cov-report=term-missing`, `python -m build`, `twine check dist/*`
+- Remote CI: GitHub Actions `CI` workflow on `phase/bnpl-installment-stacking-defense` Draft PR.
+
+### Exclusions
+
+- External credit-bureau soft-pull APIs and third-party open-banking cashflow aggregators (out of scope for in-process zero-dependency reference engine).
+
+### Micro-Task Breakdown
+
+- Task 1: Define Phase 63 roadmap & initialize `docs/PROGRESS.md`.
+- Task 2: Create `src/fraud_detection/bnpl_fraud.py` domain enums and data models + unit tests in `tests/test_bnpl_fraud.py`.
+- Task 3: Implement `LoanStackingAnalyzer`, `FirstPaymentDefaultAnalyzer`, and `ResalableGoodsAnalyzer` + unit tests.
+- Task 4: Implement `BnplFraudStore` and `BnplFraudDefenseEngine` (scoring, installment holds, resolution, `CaseManager` escalation) + unit tests.
+- Task 5: Register `BNPL_APPLICATION_EVALUATED`, `BNPL_ABUSE_DETECTED`, `BNPL_PLAN_HELD`, and `BNPL_HOLD_RESOLVED` events in `src/fraud_detection/events.py` and wire `EventBus` into `BnplFraudDefenseEngine` + tests.
+- Task 6: Wire `BnplFraudDefenseEngine` into `create_app`, add `/v1/bnpl/*` REST endpoints and Prometheus counters in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
+- Task 7: Add `bnpl-evaluate`, `bnpl-hold-resolve`, and `bnpl-summary` CLI commands in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
+- Task 8: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`) and verify Completion Gate with 100% Green CI.
+
+### Micro-Commits
+- `9835bfb`..`313de0b`: Implemented `src/fraud_detection/bnpl_fraud.py` (`BnplPlanType`, `BnplSignalType`, `BnplRiskLevel`, `BnplDefenseAction`, `InstallmentHoldStatus`, `BnplApplicationEvent`, `BnplRiskSignal`, `InstallmentPlanHold`, `BnplAssessment`, `LoanStackingAnalyzer`, `FirstPaymentDefaultAnalyzer`, `ResalableGoodsAnalyzer`, `BnplFraudStore`, `BnplFraudDefenseEngine`), registered `BNPL_APPLICATION_EVALUATED` / `BNPL_ABUSE_DETECTED` / `BNPL_PLAN_HELD` / `BNPL_HOLD_RESOLVED` events in `events.py`, added `/v1/bnpl/*` REST endpoints and Prometheus counters in `api.py`, added `bnpl-evaluate`, `bnpl-hold-resolve`, and `bnpl-summary` CLI commands in `cli.py`, added unit/API/CLI tests (`tests/test_bnpl_fraud.py`, `tests/test_api.py`, `tests/test_cli.py`), documented architecture and usage in `ARCHITECTURE.md` and `README.md`, and verified full local CI (`1310 passed`, `97.32%` total branch coverage, `build` + `twine check` passed) and 100% green remote GitHub Actions CI (run `47459989131`).
+
+
 ## Contributing to the roadmap
 
 Open an issue or a pull request that references the relevant phase item.

@@ -12104,3 +12104,192 @@ def test_automation_correlate_promo_abuse_cli(tmp_path: Path) -> None:
         ],
     )
     assert bad_val.exit_code == 2
+
+
+def test_bnpl_cli_workflows(tmp_path: Path) -> None:
+    """Validate bnpl-evaluate, bnpl-hold-resolve, and bnpl-summary CLI commands."""
+    store_file = tmp_path / "bnpl.json"
+
+    res_low = runner.invoke(
+        app,
+        [
+            "bnpl-evaluate",
+            "--borrower",
+            "bor-cli-1",
+            "--merchant",
+            "merch-1",
+            "--amount",
+            "120.0",
+            "-s",
+            str(store_file),
+            "-f",
+            "table",
+        ],
+    )
+    assert res_low.exit_code == 0, res_low.output
+    assert "BNPL Assessment " in res_low.stdout
+    assert "approve" in res_low.stdout
+
+    # Trigger hold in table mode (covers Hold ID: line)
+    res_tbl_hold = runner.invoke(
+        app,
+        [
+            "bnpl-evaluate",
+            "--borrower",
+            "bor-cli-hold-tbl",
+            "--merchant",
+            "merch-elec",
+            "--amount",
+            "850.0",
+            "--category",
+            "electronics",
+            "--account-age-hours",
+            "4.0",
+            "-s",
+            str(store_file),
+            "-f",
+            "table",
+        ],
+    )
+    assert res_tbl_hold.exit_code == 0, res_tbl_hold.output
+    assert "Hold ID:" in res_tbl_hold.stdout
+
+    # Trigger hold in JSON mode
+    res_hold = runner.invoke(
+        app,
+        [
+            "bnpl-evaluate",
+            "--borrower",
+            "bor-cli-2",
+            "--merchant",
+            "merch-lux",
+            "--amount",
+            "900.0",
+            "--category",
+            "luxury",
+            "--account-age-hours",
+            "6.0",
+            "-s",
+            str(store_file),
+            "-f",
+            "json",
+        ],
+    )
+    assert res_hold.exit_code == 0, res_hold.output
+    hold_id = json.loads(res_hold.stdout)["hold_id"]
+    assert hold_id is not None
+
+    # Resolve hold in table mode (with note)
+    res_resolve = runner.invoke(
+        app,
+        [
+            "bnpl-hold-resolve",
+            "--hold-id",
+            hold_id,
+            "--outcome",
+            "confirmed_fpd_cancelled",
+            "--note",
+            "confirmed FPD",
+            "-s",
+            str(store_file),
+            "-f",
+            "table",
+        ],
+    )
+    assert res_resolve.exit_code == 0, res_resolve.output
+    assert "confirmed_fpd_cancelled" in res_resolve.stdout
+    assert "Note: confirmed FPD" in res_resolve.stdout
+
+    # Trigger a second hold and resolve in JSON mode
+    res_hold2 = runner.invoke(
+        app,
+        [
+            "bnpl-evaluate",
+            "--borrower",
+            "bor-cli-3",
+            "--merchant",
+            "merch-lux",
+            "--amount",
+            "700.0",
+            "--prior-fpd",
+            "-s",
+            str(store_file),
+            "-f",
+            "json",
+        ],
+    )
+    assert res_hold2.exit_code == 0, res_hold2.output
+    hold_id2 = json.loads(res_hold2.stdout)["hold_id"]
+    assert hold_id2 is not None
+
+    res_resolve_json = runner.invoke(
+        app,
+        [
+            "bnpl-hold-resolve",
+            "--hold-id",
+            hold_id2,
+            "--outcome",
+            "released",
+            "-s",
+            str(store_file),
+            "-f",
+            "json",
+        ],
+    )
+    assert res_resolve_json.exit_code == 0, res_resolve_json.output
+    assert json.loads(res_resolve_json.stdout)["status"] == "released"
+
+    # Summary in table and JSON formats
+    sum_tbl = runner.invoke(app, ["bnpl-summary", "-s", str(store_file), "-f", "table"])
+    assert sum_tbl.exit_code == 0, sum_tbl.output
+    assert "BNPL & Installment Stacking Defense Summary:" in sum_tbl.stdout
+    assert "Assessments:" in sum_tbl.stdout
+
+    sum_json = runner.invoke(app, ["bnpl-summary", "-s", str(store_file), "-f", "json"])
+    assert sum_json.exit_code == 0, sum_json.output
+    sdata = json.loads(sum_json.stdout)
+    assert sdata["total_assessments"] == 4
+    assert sdata["total_holds"] == 3
+
+
+def test_bnpl_cli_error_branches(tmp_path: Path) -> None:
+    """Validate error handling for bnpl-* CLI commands."""
+    store_file = tmp_path / "bnpl_err.json"
+
+    bad_amt = runner.invoke(
+        app,
+        [
+            "bnpl-evaluate",
+            "--borrower",
+            "b1",
+            "--merchant",
+            "m1",
+            "--amount",
+            "0",
+            "-s",
+            str(store_file),
+        ],
+    )
+    assert bad_amt.exit_code == 2
+
+    missing_hold = runner.invoke(
+        app,
+        [
+            "bnpl-hold-resolve",
+            "--hold-id",
+            "bph_missing",
+            "--outcome",
+            "released",
+            "-s",
+            str(store_file),
+        ],
+    )
+    assert missing_hold.exit_code == 2
+
+    bad_store = tmp_path / "bad_bnpl.json"
+    bad_store.write_text("{invalid", encoding="utf-8")
+    assert runner.invoke(app, ["bnpl-summary", "-s", str(bad_store)]).exit_code == 2
+
+    nondict = tmp_path / "nondict_bnpl.json"
+    nondict.write_text("[]", encoding="utf-8")
+    assert runner.invoke(app, ["bnpl-summary", "-s", str(nondict)]).exit_code == 2

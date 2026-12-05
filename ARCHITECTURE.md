@@ -1130,6 +1130,28 @@ flowchart LR
 - **API, Metrics & CLI**: FastAPI exposes `POST /v1/automation/correlate-promo-abuse` and `fraud_automation_bridge_promo_abuse_correlations_total`; Typer CLI exposes `automation-correlate-promo-abuse` and surfaces `Promo Abuse Corr.` in `automation-summary`.
 
 
+## Phase 63 — Buy Now Pay Later (BNPL) & Installment Stacking / First-Payment Default Defense Engine
+
+Phase 63 delivers an in-process, zero-external-dependency Buy Now Pay Later (BNPL) & Installment Stacking / First-Payment Default Defense Engine (`bnpl_fraud.py`) that detects cross-merchant loan stacking, debt-to-limit velocity spikes, synthetic-borrower FPD rings, prior first-payment default history, and high-ticket resalable-goods bursts on new accounts, placing reversible installment plan holds and escalating high-risk incidents to `CaseManager`.
+
+```mermaid
+flowchart LR
+    App["BnplApplicationEvent\n(Borrower, Merchant, Principal, Category, Device)"] --> Stack["LoanStackingAnalyzer"]
+    App --> Fpd["FirstPaymentDefaultAnalyzer"]
+    App --> Resale["ResalableGoodsAnalyzer"]
+    Stack --> Eng["BnplFraudDefenseEngine\n(Noisy-OR Scoring + Installment Holds)"]
+    Fpd --> Eng
+    Resale --> Eng
+    Eng -->|"HOLD_INSTALLMENT_PLAN /\nDECLINE_AND_ESCALATE"| Hold["InstallmentPlanHold\n(ACTIVE -> RELEASED / CONFIRMED_FPD_CANCELLED)"]
+    Eng --> Cases["CaseManager"]
+    Eng --> Bus["EventBus\n(BNPL_*)"]
+    Eng --> Store["BnplFraudStore\n(/v1/bnpl/* & CLI)"]
+```
+
+- **Analyzers (`LoanStackingAnalyzer`, `FirstPaymentDefaultAnalyzer`, `ResalableGoodsAnalyzer`)**: Detect `CROSS_MERCHANT_LOAN_STACKING`, `DEBT_TO_LIMIT_VELOCITY_SPIKE`, `SYNTHETIC_FPD_RING`, `PRIOR_FIRST_PAYMENT_DEFAULT`, and `HIGH_TICKET_RESALABLE_BURST`.
+- **Store, EventBus, API & CLI**: `BnplFraudStore` maintains thread-safe application, assessment, hold, and FPD-marker ledgers with capacity eviction and JSON persistence; `BnplFraudDefenseEngine` escalates `HIGH`/`CRITICAL` applications to `CaseManager` and emits `BNPL_APPLICATION_EVALUATED`, `BNPL_ABUSE_DETECTED`, `BNPL_PLAN_HELD`, and `BNPL_HOLD_RESOLVED`; FastAPI exposes `/v1/bnpl/*` endpoints and Prometheus counters (`fraud_bnpl_evaluations_total`, `fraud_bnpl_signals_total`, `fraud_bnpl_holds_total`); Typer CLI exposes `bnpl-evaluate`, `bnpl-hold-resolve`, and `bnpl-summary`.
+
+
 ## Extension guidance
 
 
