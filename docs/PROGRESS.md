@@ -7,8 +7,8 @@
 
 ## Task Status
 - [x] Task 1: Define Phase 63 roadmap & initialize `docs/PROGRESS.md`.
-- [ ] Task 2: Create `src/fraud_detection/bnpl_fraud.py` domain enums and data models + unit tests in `tests/test_bnpl_fraud.py`.
-- [ ] Task 3: Implement `LoanStackingAnalyzer`, `FirstPaymentDefaultAnalyzer`, and `ResalableGoodsAnalyzer` + unit tests.
+- [x] Task 2: Create `src/fraud_detection/bnpl_fraud.py` domain enums and data models + unit tests in `tests/test_bnpl_fraud.py`.
+- [x] Task 3: Implement `LoanStackingAnalyzer`, `FirstPaymentDefaultAnalyzer`, and `ResalableGoodsAnalyzer` + unit tests.
 - [ ] Task 4: Implement `BnplFraudStore` and `BnplFraudDefenseEngine` (scoring, installment holds, resolution, `CaseManager` escalation) + unit tests.
 - [ ] Task 5: Register `BNPL_APPLICATION_EVALUATED`, `BNPL_ABUSE_DETECTED`, `BNPL_PLAN_HELD`, and `BNPL_HOLD_RESOLVED` events in `src/fraud_detection/events.py` and wire `EventBus` into `BnplFraudDefenseEngine` + tests.
 - [ ] Task 6: Wire `BnplFraudDefenseEngine` into `create_app`, add `/v1/bnpl/*` REST endpoints and Prometheus counters in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
@@ -18,8 +18,8 @@
 ## Acceptance Criteria Status
 | Criterion | Status | Evidence |
 |-----------|--------|----------|
-| AC-1 (Domain Models & Taxonomies) | PENDING | — |
-| AC-2 (BNPL & FPD Analyzers) | PENDING | — |
+| AC-1 (Domain Models & Taxonomies) | PASSED | `BnplPlanType`, `BnplSignalType`, `BnplRiskLevel`, `BnplDefenseAction`, `InstallmentHoldStatus`, `BnplApplicationEvent`, `BnplRiskSignal`, `InstallmentPlanHold`, `BnplAssessment` verified in `tests/test_bnpl_fraud.py` |
+| AC-2 (BNPL & FPD Analyzers) | PASSED | `LoanStackingAnalyzer`, `FirstPaymentDefaultAnalyzer`, and `ResalableGoodsAnalyzer` verified across all 5 signal types in `tests/test_bnpl_fraud.py` |
 | AC-3 (Store, Installment Holds & Defense Engine) | PENDING | — |
 | AC-4 (EventBus Streaming) | PENDING | — |
 | AC-5 (REST API & Metrics) | PENDING | — |
