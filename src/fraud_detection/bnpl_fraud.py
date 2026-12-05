@@ -732,7 +732,7 @@ class BnplFraudDefenseEngine:
         return round(_clamp(1.0 - complement), 4)
 
     @staticmethod
-    def _route_risk_and_action(
+    def route_risk_and_action(
         risk_score: float,
         signals: list[BnplRiskSignal],
     ) -> tuple[BnplRiskLevel, BnplDefenseAction]:
@@ -785,7 +785,7 @@ class BnplFraudDefenseEngine:
         signals.extend(self.resale_analyzer.analyze(event))
 
         risk_score = self._combine_scores(signals)
-        risk_level, action = self._route_risk_and_action(risk_score, signals)
+        risk_level, action = self.route_risk_and_action(risk_score, signals)
 
         hold_id: str | None = None
         if action in {
