@@ -396,3 +396,81 @@ class LoanStackingAnalyzer:
             )
 
         return signals
+
+
+class FirstPaymentDefaultAnalyzer:
+    """Detects synthetic-borrower FPD rings and prior first-payment default history."""
+
+    def __init__(
+        self,
+        *,
+        window_seconds: int = 86400,
+        min_ring_borrowers: int = 3,
+    ) -> None:
+        self.window_seconds = max(60, int(window_seconds))
+        self.min_ring_borrowers = max(2, int(min_ring_borrowers))
+
+    def analyze(
+        self,
+        event: BnplApplicationEvent,
+        history: list[BnplApplicationEvent],
+        *,
+        fpd_identifiers: set[str],
+        reference_time: datetime,
+    ) -> list[BnplRiskSignal]:
+        signals: list[BnplRiskSignal] = []
+
+        matched_ids = [
+            ident
+            for ident in (event.borrower_id, event.device_id, event.card_hash)
+            if ident and ident in fpd_identifiers
+        ]
+        if event.prior_fpd_flag or matched_ids:
+            signals.append(
+                BnplRiskSignal(
+                    signal_type=BnplSignalType.PRIOR_FIRST_PAYMENT_DEFAULT,
+                    severity=0.88,
+                    detail=(
+                        f"Borrower '{event.borrower_id}' or linked instrument has prior "
+                        "first-payment default (FPD) history"
+                    ),
+                    evidence={
+                        "prior_fpd_flag": event.prior_fpd_flag,
+                        "matched_fpd_identifiers": matched_ids,
+                    },
+                )
+            )
+
+        if event.device_id or event.ip_address or event.card_hash:
+            linked_borrowers = {event.borrower_id}
+            for item in history:
+                if item.tenant_id != event.tenant_id:
+                    continue
+                age = (reference_time - _parse_iso(item.timestamp)).total_seconds()
+                if not (0.0 <= age <= self.window_seconds):
+                    continue
+                shared_device = bool(event.device_id and item.device_id == event.device_id)
+                shared_ip = bool(event.ip_address and item.ip_address == event.ip_address)
+                shared_card = bool(event.card_hash and item.card_hash == event.card_hash)
+                if shared_device or shared_ip or shared_card:
+                    linked_borrowers.add(item.borrower_id)
+
+            if len(linked_borrowers) >= self.min_ring_borrowers:
+                severity = _clamp(0.76 + 0.06 * (len(linked_borrowers) - self.min_ring_borrowers))
+                signals.append(
+                    BnplRiskSignal(
+                        signal_type=BnplSignalType.SYNTHETIC_FPD_RING,
+                        severity=severity,
+                        detail=(
+                            f"{len(linked_borrowers)} distinct borrower accounts share "
+                            "device/IP/card telemetry within BNPL window"
+                        ),
+                        evidence={
+                            "linked_borrowers": len(linked_borrowers),
+                            "device_id": event.device_id,
+                            "ip_address": event.ip_address,
+                        },
+                    )
+                )
+
+        return signals
