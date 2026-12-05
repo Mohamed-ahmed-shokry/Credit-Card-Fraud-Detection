@@ -159,3 +159,164 @@ class BnplApplicationEvent:
             timestamp=str(payload.get("timestamp") or _utc_now_iso()),
             metadata=dict(payload.get("metadata", {})),
         )
+
+
+@dataclass(slots=True)
+class BnplRiskSignal:
+    """Individual BNPL stacking or first-payment default risk signal."""
+
+    signal_type: BnplSignalType | str
+    severity: float
+    detail: str
+    evidence: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.signal_type, BnplSignalType):
+            self.signal_type = BnplSignalType(str(self.signal_type).lower())
+        self.severity = round(_clamp(self.severity), 4)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "signal_type": BnplSignalType(self.signal_type).value,
+            "severity": self.severity,
+            "detail": self.detail,
+            "evidence": dict(self.evidence),
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> BnplRiskSignal:
+        return cls(
+            signal_type=BnplSignalType(str(payload["signal_type"]).lower()),
+            severity=float(payload.get("severity", 0.0)),
+            detail=str(payload.get("detail", "")),
+            evidence=dict(payload.get("evidence", {})),
+        )
+
+
+@dataclass(slots=True)
+class InstallmentPlanHold:
+    """Reversible hold placed on a suspected stacking or FPD BNPL installment plan."""
+
+    borrower_id: str
+    merchant_id: str
+    event_id: str
+    principal_amount: float
+    reason: str
+    tenant_id: str = "default"
+    hold_id: str = field(default_factory=lambda: f"bph_{uuid4().hex[:12]}")
+    status: InstallmentHoldStatus | str = InstallmentHoldStatus.ACTIVE
+    created_at: str = field(default_factory=_utc_now_iso)
+    resolved_at: str | None = None
+    resolution_note: str = ""
+
+    def __post_init__(self) -> None:
+        self.borrower_id = self.borrower_id.strip()
+        if not self.borrower_id:
+            raise ValueError("borrower_id must not be empty")
+        self.merchant_id = self.merchant_id.strip() or "unknown"
+        self.principal_amount = max(0.0, float(self.principal_amount))
+        if not isinstance(self.status, InstallmentHoldStatus):
+            self.status = InstallmentHoldStatus(str(self.status).lower())
+        self.tenant_id = self.tenant_id.strip() or "default"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "hold_id": self.hold_id,
+            "borrower_id": self.borrower_id,
+            "merchant_id": self.merchant_id,
+            "event_id": self.event_id,
+            "principal_amount": round(self.principal_amount, 2),
+            "reason": self.reason,
+            "tenant_id": self.tenant_id,
+            "status": InstallmentHoldStatus(self.status).value,
+            "created_at": self.created_at,
+            "resolved_at": self.resolved_at,
+            "resolution_note": self.resolution_note,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> InstallmentPlanHold:
+        return cls(
+            hold_id=str(payload.get("hold_id") or f"bph_{uuid4().hex[:12]}"),
+            borrower_id=str(payload["borrower_id"]),
+            merchant_id=str(payload.get("merchant_id", "unknown")),
+            event_id=str(payload.get("event_id", "")),
+            principal_amount=float(payload.get("principal_amount", 0.0)),
+            reason=str(payload.get("reason", "")),
+            tenant_id=str(payload.get("tenant_id") or "default"),
+            status=InstallmentHoldStatus(str(payload.get("status", "active")).lower()),
+            created_at=str(payload.get("created_at") or _utc_now_iso()),
+            resolved_at=payload.get("resolved_at"),
+            resolution_note=str(payload.get("resolution_note", "")),
+        )
+
+
+@dataclass(slots=True)
+class BnplAssessment:
+    """Calibrated BNPL stacking & first-payment default risk assessment."""
+
+    event_id: str
+    borrower_id: str
+    merchant_id: str
+    plan_type: BnplPlanType | str
+    principal_amount: float
+    risk_score: float
+    risk_level: BnplRiskLevel | str
+    action: BnplDefenseAction | str
+    signals: list[BnplRiskSignal] = field(default_factory=list)
+    hold_id: str | None = None
+    case_id: str | None = None
+    tenant_id: str = "default"
+    assessment_id: str = field(default_factory=lambda: f"bna_{uuid4().hex[:12]}")
+    assessed_at: str = field(default_factory=_utc_now_iso)
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.plan_type, BnplPlanType):
+            self.plan_type = BnplPlanType(str(self.plan_type).lower())
+        if not isinstance(self.risk_level, BnplRiskLevel):
+            self.risk_level = BnplRiskLevel(str(self.risk_level).lower())
+        if not isinstance(self.action, BnplDefenseAction):
+            self.action = BnplDefenseAction(str(self.action).lower())
+        self.risk_score = round(_clamp(self.risk_score), 4)
+        self.principal_amount = max(0.0, float(self.principal_amount))
+        self.tenant_id = self.tenant_id.strip() or "default"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "assessment_id": self.assessment_id,
+            "event_id": self.event_id,
+            "borrower_id": self.borrower_id,
+            "merchant_id": self.merchant_id,
+            "plan_type": BnplPlanType(self.plan_type).value,
+            "principal_amount": round(self.principal_amount, 2),
+            "risk_score": self.risk_score,
+            "risk_level": BnplRiskLevel(self.risk_level).value,
+            "action": BnplDefenseAction(self.action).value,
+            "signals": [s.to_dict() for s in self.signals],
+            "hold_id": self.hold_id,
+            "case_id": self.case_id,
+            "tenant_id": self.tenant_id,
+            "assessed_at": self.assessed_at,
+            "metadata": dict(self.metadata),
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> BnplAssessment:
+        return cls(
+            assessment_id=str(payload.get("assessment_id") or f"bna_{uuid4().hex[:12]}"),
+            event_id=str(payload["event_id"]),
+            borrower_id=str(payload["borrower_id"]),
+            merchant_id=str(payload.get("merchant_id", "unknown")),
+            plan_type=BnplPlanType(str(payload.get("plan_type", "pay_in_4")).lower()),
+            principal_amount=float(payload.get("principal_amount", 0.0)),
+            risk_score=float(payload["risk_score"]),
+            risk_level=BnplRiskLevel(str(payload["risk_level"]).lower()),
+            action=BnplDefenseAction(str(payload["action"]).lower()),
+            signals=[BnplRiskSignal.from_dict(s) for s in payload.get("signals", [])],
+            hold_id=payload.get("hold_id"),
+            case_id=payload.get("case_id"),
+            tenant_id=str(payload.get("tenant_id") or "default"),
+            assessed_at=str(payload.get("assessed_at") or _utc_now_iso()),
+            metadata=dict(payload.get("metadata", {})),
+        )
