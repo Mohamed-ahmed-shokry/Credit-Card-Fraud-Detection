@@ -320,3 +320,79 @@ class BnplAssessment:
             assessed_at=str(payload.get("assessed_at") or _utc_now_iso()),
             metadata=dict(payload.get("metadata", {})),
         )
+
+
+class LoanStackingAnalyzer:
+    """Detects cross-merchant BNPL loan stacking and debt-to-limit velocity spikes."""
+
+    def __init__(
+        self,
+        *,
+        window_seconds: int = 86400,
+        min_distinct_merchants: int = 3,
+        limit_utilization_ratio: float = 0.85,
+    ) -> None:
+        self.window_seconds = max(60, int(window_seconds))
+        self.min_distinct_merchants = max(2, int(min_distinct_merchants))
+        self.limit_utilization_ratio = _clamp(limit_utilization_ratio, 0.2, 2.0)
+
+    def analyze(
+        self,
+        event: BnplApplicationEvent,
+        history: list[BnplApplicationEvent],
+        *,
+        reference_time: datetime,
+    ) -> list[BnplRiskSignal]:
+        signals: list[BnplRiskSignal] = []
+        recent_borrower = [
+            item
+            for item in history
+            if item.borrower_id == event.borrower_id
+            and item.tenant_id == event.tenant_id
+            and 0.0
+            <= (reference_time - _parse_iso(item.timestamp)).total_seconds()
+            <= self.window_seconds
+        ]
+
+        distinct_merchants = {item.merchant_id for item in recent_borrower} | {event.merchant_id}
+        if len(distinct_merchants) >= self.min_distinct_merchants:
+            severity = _clamp(0.68 + 0.08 * (len(distinct_merchants) - self.min_distinct_merchants))
+            signals.append(
+                BnplRiskSignal(
+                    signal_type=BnplSignalType.CROSS_MERCHANT_LOAN_STACKING,
+                    severity=severity,
+                    detail=(
+                        f"Borrower '{event.borrower_id}' opened BNPL plans across "
+                        f"{len(distinct_merchants)} distinct merchants within "
+                        f"{self.window_seconds}s"
+                    ),
+                    evidence={
+                        "distinct_merchants": len(distinct_merchants),
+                        "window_seconds": self.window_seconds,
+                    },
+                )
+            )
+
+        cumulative_principal = sum(item.principal_amount for item in recent_borrower) + (
+            event.principal_amount
+        )
+        utilization = cumulative_principal / event.credit_limit
+        if utilization >= self.limit_utilization_ratio:
+            severity = _clamp(0.55 + 0.25 * min(1.5, utilization - self.limit_utilization_ratio))
+            signals.append(
+                BnplRiskSignal(
+                    signal_type=BnplSignalType.DEBT_TO_LIMIT_VELOCITY_SPIKE,
+                    severity=severity,
+                    detail=(
+                        f"Borrower '{event.borrower_id}' reached {utilization:.0%} of "
+                        f"credit limit (${cumulative_principal:.2f}/${event.credit_limit:.2f})"
+                    ),
+                    evidence={
+                        "cumulative_principal": round(cumulative_principal, 2),
+                        "credit_limit": round(event.credit_limit, 2),
+                        "utilization_ratio": round(utilization, 4),
+                    },
+                )
+            )
+
+        return signals
