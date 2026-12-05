@@ -11927,6 +11927,7 @@ def _load_automation_state(
                 wallet_engine=wallet,
                 mule_engine=mule,
                 card_testing_engine=card_testing,
+                promo_abuse_engine=PromoAbuseDefenseEngine(),
             ),
             store,
         )
@@ -11945,6 +11946,7 @@ def _load_automation_state(
             wallet_engine=wallet,
             mule_engine=mule,
             card_testing_engine=card_testing,
+            promo_abuse_engine=PromoAbuseDefenseEngine(),
         ),
         store,
     )
@@ -12051,6 +12053,7 @@ def automation_summary(
         typer.echo(f"  Tokens Suspended:     {summary_data['tokens_suspended_count']}")
         typer.echo(f"  APP Scam Correlations:{summary_data['app_scam_correlations_count']:>2}")
         typer.echo(f"  Card-Testing Corr.:   {summary_data['card_testing_correlations_count']}")
+        typer.echo(f"  Promo Abuse Corr.:    {summary_data['promo_abuse_correlations_count']}")
         for status_key, cnt in summary_data["by_status"].items():
             typer.echo(f"    {status_key:22s}: {cnt}")
     else:
@@ -12138,6 +12141,51 @@ def automation_correlate_card_testing(
         typer.echo(f"Status:            {BridgeDispatchStatus(record.status).value}")
         typer.echo(f"SOAR Execution:    {record.soar_execution_id or 'none'}")
         typer.echo(f"Merchant Throttle: {record.metadata.get('merchant_throttle_id') or 'none'}")
+        patterns = record.metadata.get("patterns_detected", [])
+        typer.echo(f"Patterns Detected: {', '.join(patterns) if patterns else 'none'}")
+    else:
+        typer.echo(json.dumps(record.to_dict(), indent=2))
+
+
+@app.command("automation-correlate-promo-abuse")
+def automation_correlate_promo_abuse(
+    account_id: Annotated[str, typer.Option("--account", help="Suspected abusive account ID.")],
+    promo_code: Annotated[str, typer.Option("--code", help="Promo/coupon code.")] = "unknown",
+    promo_value: Annotated[float, typer.Option("--value", help="Promo/loyalty value.")] = 0.0,
+    score: Annotated[float, typer.Option("--score", help="Promo abuse risk score (0-1).")] = 0.86,
+    tenant_id: Annotated[str, typer.Option("--tenant-id", "-t", help="Tenant identifier.")] = (
+        "default"
+    ),
+    store_file: Annotated[
+        Path,
+        typer.Option("--store-file", "-s", help="Path to automation bridge state JSON file."),
+    ] = Path("automation_bridge_store.json"),
+    output_format: Annotated[
+        str, typer.Option("--format", "-f", help="Output format (table or json).")
+    ] = "table",
+) -> None:
+    """Correlate promo/loyalty abuse with wallet freeze, Orchestrator, and SOAR."""
+    if not 0.0 <= score <= 1.0:
+        _abort("score must be between 0.0 and 1.0")
+    if promo_value < 0.0:
+        _abort("value must be non-negative")
+    bridge, store = _load_automation_state(store_file)
+    record = bridge.correlate_promo_abuse_incident(
+        account_id=account_id,
+        promo_code=promo_code,
+        promo_value=promo_value,
+        risk_score=score,
+        tenant_id=tenant_id,
+        source_event_type="cli.automation_correlate_promo_abuse",
+    )
+    _save_automation_state(store, store_file)
+    if output_format.lower() == "table":
+        typer.echo(f"Dispatch ID:       {record.dispatch_id}")
+        typer.echo(f"Account:           {record.entity_id}")
+        typer.echo(f"Action:            {BridgeRuleAction(record.action).value}")
+        typer.echo(f"Status:            {BridgeDispatchStatus(record.status).value}")
+        typer.echo(f"SOAR Execution:    {record.soar_execution_id or 'none'}")
+        typer.echo(f"Wallet Freeze:     {record.metadata.get('wallet_freeze_id') or 'none'}")
         patterns = record.metadata.get("patterns_detected", [])
         typer.echo(f"Patterns Detected: {', '.join(patterns) if patterns else 'none'}")
     else:

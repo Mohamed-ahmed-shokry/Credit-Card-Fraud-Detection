@@ -382,3 +382,31 @@ def test_card_testing_to_merchant_bust_out_cross_signal_pattern() -> None:
         ],
     )
     assert CrossSignalPattern.CARD_TESTING_TO_MERCHANT_BUST_OUT in fp_assessment.patterns_detected
+
+
+def test_promo_abuse_to_first_party_ring_cross_signal_pattern() -> None:
+    orch = UnifiedRiskOrchestrator()
+    assessment = orch.evaluate_entity(
+        "acct-promo-ring-1",
+        signals=[
+            DomainRiskSignal(
+                entity_id="acct-promo-ring-1", domain=RiskDomain.PROMO_ABUSE, score=0.88
+            ),
+            DomainRiskSignal(
+                entity_id="acct-promo-ring-1", domain=RiskDomain.FIRST_PARTY, score=0.78
+            ),
+        ],
+    )
+    assert CrossSignalPattern.PROMO_ABUSE_TO_FIRST_PARTY_RING in assessment.patterns_detected
+    assert assessment.risk_level in {UnifiedRiskLevel.HIGH, UnifiedRiskLevel.CRITICAL}
+    restored = UnifiedRiskAssessment.from_dict(assessment.to_dict())
+    assert CrossSignalPattern.PROMO_ABUSE_TO_FIRST_PARTY_RING in restored.patterns_detected
+
+    ato_assessment = orch.evaluate_entity(
+        "acct-promo-ato-2",
+        signals=[
+            DomainRiskSignal(entity_id="acct-promo-ato-2", domain="promo_abuse", score=0.84),
+            DomainRiskSignal(entity_id="acct-promo-ato-2", domain=RiskDomain.ATO, score=0.76),
+        ],
+    )
+    assert CrossSignalPattern.PROMO_ABUSE_TO_FIRST_PARTY_RING in ato_assessment.patterns_detected

@@ -46,6 +46,7 @@ class RiskDomain(StrEnum):
     FIRST_PARTY = "first_party"
     APP_SCAM = "app_scam"
     CARD_TESTING = "card_testing"
+    PROMO_ABUSE = "promo_abuse"
     TRANSACTION = "transaction"
     CUSTOM = "custom"
 
@@ -77,6 +78,7 @@ class CrossSignalPattern(StrEnum):
     SYNTHETIC_BUST_OUT = "synthetic_bust_out"
     APP_SCAM_TO_MULE_BENEFICIARY = "app_scam_to_mule_beneficiary"
     CARD_TESTING_TO_MERCHANT_BUST_OUT = "card_testing_to_merchant_bust_out"
+    PROMO_ABUSE_TO_FIRST_PARTY_RING = "promo_abuse_to_first_party_ring"
     MULTI_VECTOR_SYNDICATE = "multi_vector_syndicate"
     ESCALATED_REPEAT_OFFENDER = "escalated_repeat_offender"
 
@@ -89,6 +91,7 @@ DEFAULT_DOMAIN_WEIGHTS: dict[str, float] = {
     RiskDomain.FIRST_PARTY.value: 0.95,
     RiskDomain.APP_SCAM.value: 1.15,
     RiskDomain.CARD_TESTING.value: 1.15,
+    RiskDomain.PROMO_ABUSE.value: 1.05,
     RiskDomain.TRANSACTION.value: 1.00,
     RiskDomain.CUSTOM.value: 0.90,
 }
@@ -313,6 +316,7 @@ class CrossSignalAnalyzer:
         first_party = domain_scores.get(RiskDomain.FIRST_PARTY.value, 0.0)
         app_scam = domain_scores.get(RiskDomain.APP_SCAM.value, 0.0)
         card_testing = domain_scores.get(RiskDomain.CARD_TESTING.value, 0.0)
+        promo_abuse = domain_scores.get(RiskDomain.PROMO_ABUSE.value, 0.0)
         transaction = domain_scores.get(RiskDomain.TRANSACTION.value, 0.0)
 
         if ato >= thr and mule >= thr:
@@ -342,6 +346,12 @@ class CrossSignalAnalyzer:
             rationale.append(
                 f"Card testing ({card_testing:.2f}) + gateway/merchant risk "
                 f"({max(transaction, aml, first_party):.2f}) indicates merchant bust-out"
+            )
+        if promo_abuse >= thr and (first_party >= thr or ato >= thr or synthetic >= thr):
+            patterns.append(CrossSignalPattern.PROMO_ABUSE_TO_FIRST_PARTY_RING)
+            rationale.append(
+                f"Promo/loyalty abuse ({promo_abuse:.2f}) + first-party/identity risk "
+                f"({max(first_party, ato, synthetic):.2f}) indicates organized bonus/refund ring"
             )
 
         elevated_domains = [d for d, s in domain_scores.items() if s >= thr]

@@ -2806,8 +2806,22 @@ class AutomationPolicyRequest(BaseModel):
     auto_correlate_mule_beneficiaries: bool = True
     auto_forward_card_testing_signals: bool = True
     auto_protect_merchant_gateways: bool = True
+    auto_forward_promo_abuse_signals: bool = True
+    auto_freeze_promo_wallets: bool = True
     min_soar_risk_level: UnifiedRiskLevel = UnifiedRiskLevel.HIGH
     cooldown_seconds: int = Field(default=300, ge=0)
+
+
+class AutomationPromoAbuseCorrelateRequest(BaseModel):
+    """Request payload for manually correlating promo/loyalty abuse with Orchestrator/SOAR."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    account_id: str = Field(..., min_length=1)
+    promo_code: str = Field(default="unknown", min_length=1)
+    promo_value: float = Field(default=0.0, ge=0.0)
+    risk_score: float = Field(default=0.86, ge=0.0, le=1.0)
+    tenant_id: str = Field(default="default", min_length=1)
 
 
 class AutomationCardTestingCorrelateRequest(BaseModel):
@@ -3867,6 +3881,12 @@ def create_app(
         ["tenant_id"],
         registry=metrics_registry,
     )
+    automation_bridge_promo_abuse_correlations_counter = Counter(
+        "fraud_automation_bridge_promo_abuse_correlations_total",
+        "Total promo/loyalty abuse to first-party ring correlations executed by the bridge.",
+        ["tenant_id"],
+        registry=metrics_registry,
+    )
     app_scam_evaluations_counter = Counter(
         "fraud_app_scam_evaluations_total",
         "Total Authorized Push Payment (APP) scam evaluations performed.",
@@ -4553,6 +4573,14 @@ def create_app(
         application.state.card_testing_evaluations_counter = card_testing_evaluations_counter
         application.state.card_testing_signals_counter = card_testing_signals_counter
         application.state.card_testing_throttles_counter = card_testing_throttles_counter
+        resolved_promo_abuse_engine = promo_abuse_engine or PromoAbuseDefenseEngine(
+            case_manager=application.state.case_manager,
+            event_bus=resolved_event_bus,
+        )
+        application.state.promo_abuse_engine = resolved_promo_abuse_engine
+        application.state.promo_abuse_evaluations_counter = promo_abuse_evaluations_counter
+        application.state.promo_abuse_signals_counter = promo_abuse_signals_counter
+        application.state.promo_abuse_freezes_counter = promo_abuse_freezes_counter
         resolved_automation_bridge = automation_bridge or CrossEngineAutomationBridge(
             event_bus=resolved_event_bus,
             orchestrator=resolved_risk_orchestrator,
@@ -4560,6 +4588,7 @@ def create_app(
             wallet_engine=resolved_wallet_engine,
             mule_engine=resolved_mule_engine,
             card_testing_engine=resolved_card_testing_engine,
+            promo_abuse_engine=resolved_promo_abuse_engine,
         )
         resolved_automation_bridge.attach()
         application.state.automation_bridge = resolved_automation_bridge
@@ -4578,6 +4607,9 @@ def create_app(
         application.state.automation_bridge_card_testing_correlations_counter = (
             automation_bridge_card_testing_correlations_counter
         )
+        application.state.automation_bridge_promo_abuse_correlations_counter = (
+            automation_bridge_promo_abuse_correlations_counter
+        )
         resolved_app_scam_engine = app_scam_engine or AppScamDefenseEngine(
             case_manager=application.state.case_manager,
             event_bus=resolved_event_bus,
@@ -4586,14 +4618,6 @@ def create_app(
         application.state.app_scam_evaluations_counter = app_scam_evaluations_counter
         application.state.app_scam_signals_counter = app_scam_signals_counter
         application.state.app_scam_holds_counter = app_scam_holds_counter
-        resolved_promo_abuse_engine = promo_abuse_engine or PromoAbuseDefenseEngine(
-            case_manager=application.state.case_manager,
-            event_bus=resolved_event_bus,
-        )
-        application.state.promo_abuse_engine = resolved_promo_abuse_engine
-        application.state.promo_abuse_evaluations_counter = promo_abuse_evaluations_counter
-        application.state.promo_abuse_signals_counter = promo_abuse_signals_counter
-        application.state.promo_abuse_freezes_counter = promo_abuse_freezes_counter
         application.state.audit_sink = resolved_audit_sink
         application.state.explanation_provider = explanation_provider
         application.state.fallback_mode = resolved_fallback_mode
@@ -10046,6 +10070,17 @@ def create_app(
             )
             if ct_corr_c is not None:
                 ct_corr_c.labels(tenant_id=record.tenant_id).inc()
+        if (
+            BridgeRuleAction(record.action) is BridgeRuleAction.CORRELATE_PROMO_ABUSE_RING
+            and BridgeDispatchStatus(record.status) is BridgeDispatchStatus.EXECUTED
+        ):
+            pa_corr_c = getattr(
+                request.app.state,
+                "automation_bridge_promo_abuse_correlations_counter",
+                None,
+            )
+            if pa_corr_c is not None:
+                pa_corr_c.labels(tenant_id=record.tenant_id).inc()
 
     @application.get(
         "/v1/automation/status",
@@ -10179,6 +10214,36 @@ def create_app(
             risk_score=payload.risk_score,
             tenant_id=payload.tenant_id,
             source_event_type="api.manual_card_testing_correlation",
+        )
+        _record_automation_metrics(request, record)
+        return _automation_dispatch_to_response(record)
+
+    @application.post(
+        "/v1/automation/correlate-promo-abuse",
+        response_model=AutomationDispatchResponse,
+        responses={500: {"description": "Automation bridge not initialized."}},
+        tags=["automation_bridge"],
+    )
+    async def automation_correlate_promo_abuse_endpoint(
+        payload: AutomationPromoAbuseCorrelateRequest,
+        request: Request,
+    ) -> AutomationDispatchResponse | JSONResponse:
+        """Correlate promo/loyalty abuse with wallet freeze, Orchestrator, and SOAR."""
+        bridge: CrossEngineAutomationBridge | None = getattr(
+            request.app.state, "automation_bridge", None
+        )
+        if bridge is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Automation bridge not initialized."},
+            )
+        record = bridge.correlate_promo_abuse_incident(
+            account_id=payload.account_id,
+            promo_code=payload.promo_code,
+            promo_value=payload.promo_value,
+            risk_score=payload.risk_score,
+            tenant_id=payload.tenant_id,
+            source_event_type="api.manual_promo_abuse_correlation",
         )
         _record_automation_metrics(request, record)
         return _automation_dispatch_to_response(record)

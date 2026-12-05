@@ -2454,6 +2454,26 @@ FastAPI Promo, Referral & Loyalty Abuse Defense REST endpoints:
 - `GET /v1/promo-abuse/metrics`: Inspect operational promo-abuse counts, protected value, and wallet freeze statuses.
 - Prometheus metrics: `fraud_promo_abuse_evaluations_total`, `fraud_promo_abuse_signals_total`, `fraud_promo_abuse_freezes_total`.
 
+### Promo/Loyalty Abuse ↔ First-Party & SOAR Bridge Correlation (Phase 62)
+
+```bash
+# Correlate a promo/loyalty abuse ring with wallet freeze, Orchestrator, and SOAR
+fraud-detect automation-correlate-promo-abuse \
+  --account acct_promo_1 \
+  --code WELCOME50 \
+  --value 50.0 \
+  --score 0.91 \
+  --format table
+
+# View bridge summary including Promo Abuse correlations
+fraud-detect automation-summary --format table
+```
+
+FastAPI & EventBus Promo/Loyalty Abuse Bridge Correlation additions:
+- `POST /v1/automation/correlate-promo-abuse`: Correlate promo/loyalty abuse with protective wallet freeze, `UnifiedRiskOrchestrator` (`PROMO_ABUSE_TO_FIRST_PARTY_RING`), and `SoarEngine`.
+- `POST /v1/automation/policy`: Supports `auto_forward_promo_abuse_signals` and `auto_freeze_promo_wallets` toggles.
+- Prometheus metric: `fraud_automation_bridge_promo_abuse_correlations_total`.
+
 ## Reference label-delay analysis
 
 

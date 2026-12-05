@@ -8082,3 +8082,69 @@ def test_promo_abuse_api_error_branches(api_context: tuple[Path, Any, Path]) -> 
         uninit = client.get("/v1/promo-abuse/metrics")
         assert uninit.status_code == 200
         assert uninit.json()["status"] == "uninitialized"
+
+
+def test_automation_bridge_promo_abuse_correlation_api(
+    api_context: tuple[Path, Any, Path],
+) -> None:
+    """Validate /v1/automation/correlate-promo-abuse, live cascade, and Prometheus metric."""
+    _, model, _ = api_context
+    app = create_app(model=model)
+
+    with TestClient(app) as client:
+        # 1. Manual correlation via POST /v1/automation/correlate-promo-abuse
+        corr = client.post(
+            "/v1/automation/correlate-promo-abuse",
+            json={
+                "account_id": "acct-pa-bridge-1",
+                "promo_code": "WELCOME50",
+                "promo_value": 50.0,
+                "risk_score": 0.91,
+                "tenant_id": "tenant-pa-bridge",
+            },
+        )
+        assert corr.status_code == 200
+        body = corr.json()
+        assert body["action"] == "correlate_promo_abuse_ring"
+        assert body["status"] == "executed"
+        assert body["soar_execution_id"] is not None
+        assert body["metadata"]["wallet_freeze_id"] is not None
+        assert "promo_abuse_to_first_party_ring" in body["metadata"]["patterns_detected"]
+
+        # 2. Live self-referral via /v1/promo-abuse/evaluate auto-correlates via EventBus
+        ev = client.post(
+            "/v1/promo-abuse/evaluate",
+            json={
+                "account_id": "acct-pa-bridge-2",
+                "event_type": "referral_claim",
+                "promo_value": 85.0,
+                "promo_code": "REF85",
+                "referrer_account_id": "acct-pa-bridge-2",
+                "tenant_id": "tenant-pa-bridge",
+            },
+        )
+        assert ev.status_code == 200
+        assert ev.json()["freeze_id"] is not None
+
+        disps = client.get(
+            "/v1/automation/dispatches?entity_id=acct-pa-bridge-2&action=correlate_promo_abuse_ring"
+        )
+        assert disps.status_code == 200
+        assert disps.json()["total_count"] >= 1
+
+        # 3. Status summary & Prometheus metric
+        st = client.get("/v1/automation/status")
+        assert st.status_code == 200
+        assert st.json()["promo_abuse_correlations_count"] == 2
+
+        prom = client.get("/metrics")
+        assert prom.status_code == 200
+        assert "fraud_automation_bridge_promo_abuse_correlations_total" in prom.text
+
+        # 4. 500 error branch when automation_bridge is uninitialized
+        app.state.automation_bridge = None
+        err = client.post(
+            "/v1/automation/correlate-promo-abuse",
+            json={"account_id": "acct-x", "promo_code": "X", "promo_value": 10.0},
+        )
+        assert err.status_code == 500
