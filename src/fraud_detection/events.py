@@ -143,6 +143,10 @@ class EventType(StrEnum):
     CARD_TESTING_ATTACK_DETECTED = "fraud.card_testing.attack_detected"
     BIN_THROTTLE_APPLIED = "fraud.card_testing.bin_throttle_applied"
     BIN_THROTTLE_LIFTED = "fraud.card_testing.bin_throttle_lifted"
+    PROMO_ABUSE_EVALUATED = "fraud.promo_abuse.evaluated"
+    PROMO_ABUSE_DETECTED = "fraud.promo_abuse.detected"
+    LOYALTY_WALLET_FROZEN = "fraud.promo_abuse.loyalty_wallet_frozen"
+    LOYALTY_WALLET_RESOLVED = "fraud.promo_abuse.loyalty_wallet_resolved"
 
 
 class EventDeliveryStatus(StrEnum):
