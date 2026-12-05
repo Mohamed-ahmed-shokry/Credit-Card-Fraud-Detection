@@ -223,6 +223,13 @@ from fraud_detection.pipeline import (
     replay_audit_log_through_pipeline,
     simulate_pipeline_chaos,
 )
+from fraud_detection.bnpl_fraud import (
+    BnplAssessment,
+    BnplFraudDefenseEngine,
+    BnplPlanType,
+    InstallmentHoldStatus,
+    InstallmentPlanHold,
+)
 from fraud_detection.promo_abuse import (
     LoyaltyWalletFreeze,
     PromoAbuseAssessment,
@@ -3154,6 +3161,94 @@ def _promo_abuse_freeze_to_response(freeze: LoyaltyWalletFreeze) -> PromoAbuseFr
     return PromoAbuseFreezeResponse(**freeze.to_dict())
 
 
+class BnplEvaluateRequest(BaseModel):
+    """Request payload for evaluating a BNPL installment application."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    borrower_id: str = Field(..., min_length=1)
+    merchant_id: str = Field(..., min_length=1)
+    principal_amount: float = Field(..., gt=0.0)
+    plan_type: BnplPlanType = BnplPlanType.PAY_IN_4
+    installment_count: int = Field(default=4, ge=1)
+    merchant_category: str = Field(default="general")
+    device_id: str = Field(default="")
+    ip_address: str = Field(default="")
+    card_hash: str = Field(default="")
+    account_age_hours: float = Field(default=720.0, ge=0.0)
+    credit_limit: float = Field(default=1500.0, gt=0.0)
+    prior_fpd_flag: bool = Field(default=False)
+    tenant_id: str = Field(default="default", min_length=1)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class BnplAssessmentResponse(BaseModel):
+    """Response payload for a BNPL stacking/FPD risk assessment."""
+
+    assessment_id: str
+    event_id: str
+    borrower_id: str
+    merchant_id: str
+    plan_type: str
+    principal_amount: float
+    risk_score: float
+    risk_level: str
+    action: str
+    signals: list[dict[str, Any]]
+    hold_id: str | None = None
+    case_id: str | None = None
+    tenant_id: str
+    assessed_at: str
+    metadata: dict[str, Any]
+
+
+class BnplAssessmentListResponse(BaseModel):
+    """Paginated list of BNPL assessments."""
+
+    total_count: int
+    assessments: list[BnplAssessmentResponse]
+
+
+class BnplHoldResponse(BaseModel):
+    """Response payload for a BNPL installment plan hold."""
+
+    hold_id: str
+    borrower_id: str
+    merchant_id: str
+    event_id: str
+    principal_amount: float
+    reason: str
+    tenant_id: str
+    status: str
+    created_at: str
+    resolved_at: str | None = None
+    resolution_note: str
+
+
+class BnplHoldListResponse(BaseModel):
+    """Paginated list of BNPL installment plan holds."""
+
+    total_count: int
+    holds: list[BnplHoldResponse]
+
+
+class BnplHoldResolveRequest(BaseModel):
+    """Request payload for resolving an active BNPL installment plan hold."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    outcome: InstallmentHoldStatus
+    note: str = Field(default="")
+
+
+def _bnpl_assessment_to_response(assessment: BnplAssessment) -> BnplAssessmentResponse:
+    return BnplAssessmentResponse(**assessment.to_dict())
+
+
+def _bnpl_hold_to_response(hold: InstallmentPlanHold) -> BnplHoldResponse:
+    return BnplHoldResponse(**hold.to_dict())
+
+
 def create_app(
     *,
     model: FraudModel | None = None,
@@ -3250,6 +3345,7 @@ def create_app(
     app_scam_engine: AppScamDefenseEngine | None = None,
     card_testing_engine: CardTestingDefenseEngine | None = None,
     promo_abuse_engine: PromoAbuseDefenseEngine | None = None,
+    bnpl_engine: BnplFraudDefenseEngine | None = None,
 ) -> FastAPI:
     """Create an application using an injected model or a trusted artifact path.
 
@@ -3941,6 +4037,24 @@ def create_app(
         ["tenant_id", "status"],
         registry=metrics_registry,
     )
+    bnpl_evaluations_counter = Counter(
+        "fraud_bnpl_evaluations_total",
+        "Total BNPL installment stacking and FPD evaluations performed.",
+        ["tenant_id", "risk_level", "action"],
+        registry=metrics_registry,
+    )
+    bnpl_signals_counter = Counter(
+        "fraud_bnpl_signals_total",
+        "Total BNPL stacking and FPD signals detected by signal type.",
+        ["tenant_id", "signal_type"],
+        registry=metrics_registry,
+    )
+    bnpl_holds_counter = Counter(
+        "fraud_bnpl_holds_total",
+        "Total BNPL installment plan holds placed or resolved.",
+        ["tenant_id", "status"],
+        registry=metrics_registry,
+    )
     merchant_anomalies_counter = Counter(
         "fraud_merchant_anomalies_total",
         "Total merchant risk and chargeback anomalies detected by anomaly type.",
@@ -4581,6 +4695,14 @@ def create_app(
         application.state.promo_abuse_evaluations_counter = promo_abuse_evaluations_counter
         application.state.promo_abuse_signals_counter = promo_abuse_signals_counter
         application.state.promo_abuse_freezes_counter = promo_abuse_freezes_counter
+        resolved_bnpl_engine = bnpl_engine or BnplFraudDefenseEngine(
+            case_manager=application.state.case_manager,
+            event_bus=resolved_event_bus,
+        )
+        application.state.bnpl_engine = resolved_bnpl_engine
+        application.state.bnpl_evaluations_counter = bnpl_evaluations_counter
+        application.state.bnpl_signals_counter = bnpl_signals_counter
+        application.state.bnpl_holds_counter = bnpl_holds_counter
         resolved_automation_bridge = automation_bridge or CrossEngineAutomationBridge(
             event_bus=resolved_event_bus,
             orchestrator=resolved_risk_orchestrator,
