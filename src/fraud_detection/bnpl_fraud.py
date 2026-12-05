@@ -474,3 +474,47 @@ class FirstPaymentDefaultAnalyzer:
                 )
 
         return signals
+
+
+HIGH_RESALE_CATEGORIES: frozenset[str] = frozenset(
+    {"electronics", "luxury", "jewelry", "gift_cards", "sneakers", "watches"}
+)
+
+
+class ResalableGoodsAnalyzer:
+    """Detects high-ticket resalable-goods BNPL bursts on fresh or thin-file accounts."""
+
+    def __init__(
+        self,
+        *,
+        high_ticket_amount: float = 500.0,
+        new_account_max_hours: float = 72.0,
+    ) -> None:
+        self.high_ticket_amount = max(1.0, float(high_ticket_amount))
+        self.new_account_max_hours = max(1.0, float(new_account_max_hours))
+
+    def analyze(self, event: BnplApplicationEvent) -> list[BnplRiskSignal]:
+        if (
+            event.merchant_category in HIGH_RESALE_CATEGORIES
+            and event.principal_amount >= self.high_ticket_amount
+            and event.account_age_hours <= self.new_account_max_hours
+        ):
+            ticket_ratio = event.principal_amount / self.high_ticket_amount
+            severity = _clamp(0.62 + 0.08 * min(3.0, ticket_ratio - 1.0))
+            return [
+                BnplRiskSignal(
+                    signal_type=BnplSignalType.HIGH_TICKET_RESALABLE_BURST,
+                    severity=severity,
+                    detail=(
+                        f"New account ({event.account_age_hours:.1f}h) requested "
+                        f"${event.principal_amount:.2f} BNPL plan in high-resale "
+                        f"category '{event.merchant_category}'"
+                    ),
+                    evidence={
+                        "merchant_category": event.merchant_category,
+                        "principal_amount": round(event.principal_amount, 2),
+                        "account_age_hours": event.account_age_hours,
+                    },
+                )
+            ]
+        return []
