@@ -9,9 +9,12 @@ and streams domain lifecycle events to ``EventBus``.
 
 from __future__ import annotations
 
+import json
+import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -518,3 +521,179 @@ class ResalableGoodsAnalyzer:
                 )
             ]
         return []
+
+
+class BnplFraudStore:
+    """Thread-safe ledger of BNPL applications, assessments, holds, and FPD markers."""
+
+    def __init__(self, *, max_records: int = 5000) -> None:
+        self.max_records = max(1, int(max_records))
+        self._lock = threading.RLock()
+        self._events: list[BnplApplicationEvent] = []
+        self._assessments: dict[str, BnplAssessment] = {}
+        self._assessment_order: list[str] = []
+        self._holds: dict[str, InstallmentPlanHold] = {}
+        self._hold_order: list[str] = []
+        self._fpd_identifiers: set[str] = set()
+
+    def record_event(self, event: BnplApplicationEvent) -> None:
+        with self._lock:
+            self._events.append(event)
+            if len(self._events) > self.max_records:
+                self._events = self._events[-self.max_records :]
+
+    def recent_events(self, *, tenant_id: str | None = None) -> list[BnplApplicationEvent]:
+        with self._lock:
+            return [
+                item for item in self._events if tenant_id is None or item.tenant_id == tenant_id
+            ]
+
+    def mark_first_payment_default(self, identifier: str) -> None:
+        cleaned = identifier.strip()
+        if cleaned:
+            with self._lock:
+                self._fpd_identifiers.add(cleaned)
+
+    def fpd_identifiers(self) -> set[str]:
+        with self._lock:
+            return set(self._fpd_identifiers)
+
+    def record_assessment(self, assessment: BnplAssessment) -> None:
+        with self._lock:
+            if assessment.assessment_id not in self._assessments:
+                self._assessment_order.append(assessment.assessment_id)
+            self._assessments[assessment.assessment_id] = assessment
+            while len(self._assessment_order) > self.max_records:
+                evicted = self._assessment_order.pop(0)
+                self._assessments.pop(evicted, None)
+
+    def get_assessment(self, assessment_id: str) -> BnplAssessment | None:
+        with self._lock:
+            return self._assessments.get(assessment_id)
+
+    def list_assessments(
+        self,
+        *,
+        tenant_id: str | None = None,
+        borrower_id: str | None = None,
+        risk_level: BnplRiskLevel | str | None = None,
+        limit: int = 100,
+    ) -> list[BnplAssessment]:
+        lvl_filter = BnplRiskLevel(str(risk_level).lower()) if risk_level is not None else None
+        with self._lock:
+            items = [self._assessments[aid] for aid in reversed(self._assessment_order)]
+        filtered = [
+            item
+            for item in items
+            if (tenant_id is None or item.tenant_id == tenant_id)
+            and (borrower_id is None or item.borrower_id == borrower_id)
+            and (lvl_filter is None or item.risk_level == lvl_filter)
+        ]
+        return filtered[: max(1, int(limit))]
+
+    def record_hold(self, hold: InstallmentPlanHold) -> None:
+        with self._lock:
+            if hold.hold_id not in self._holds:
+                self._hold_order.append(hold.hold_id)
+            self._holds[hold.hold_id] = hold
+            while len(self._hold_order) > self.max_records:
+                evicted = self._hold_order.pop(0)
+                self._holds.pop(evicted, None)
+
+    def get_hold(self, hold_id: str) -> InstallmentPlanHold | None:
+        with self._lock:
+            return self._holds.get(hold_id)
+
+    def list_holds(
+        self,
+        *,
+        tenant_id: str | None = None,
+        borrower_id: str | None = None,
+        status: InstallmentHoldStatus | str | None = None,
+        limit: int = 100,
+    ) -> list[InstallmentPlanHold]:
+        st_filter = InstallmentHoldStatus(str(status).lower()) if status is not None else None
+        with self._lock:
+            items = [self._holds[hid] for hid in reversed(self._hold_order)]
+        filtered = [
+            item
+            for item in items
+            if (tenant_id is None or item.tenant_id == tenant_id)
+            and (borrower_id is None or item.borrower_id == borrower_id)
+            and (st_filter is None or item.status == st_filter)
+        ]
+        return filtered[: max(1, int(limit))]
+
+    def summary(self, *, tenant_id: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            assessments = [
+                item
+                for item in self._assessments.values()
+                if tenant_id is None or item.tenant_id == tenant_id
+            ]
+            holds = [
+                item
+                for item in self._holds.values()
+                if tenant_id is None or item.tenant_id == tenant_id
+            ]
+            fpd_count = len(self._fpd_identifiers)
+        by_level = {lvl.value: 0 for lvl in BnplRiskLevel}
+        by_action = {act.value: 0 for act in BnplDefenseAction}
+        protected = 0.0
+        for item in assessments:
+            by_level[BnplRiskLevel(item.risk_level).value] += 1
+            by_action[BnplDefenseAction(item.action).value] += 1
+            if item.action in {
+                BnplDefenseAction.HOLD_INSTALLMENT_PLAN,
+                BnplDefenseAction.DECLINE_AND_ESCALATE,
+            }:
+                protected += item.principal_amount
+        holds_by_status = {st.value: 0 for st in InstallmentHoldStatus}
+        for hold in holds:
+            holds_by_status[InstallmentHoldStatus(hold.status).value] += 1
+        return {
+            "total_assessments": len(assessments),
+            "total_holds": len(holds),
+            "active_holds": holds_by_status[InstallmentHoldStatus.ACTIVE.value],
+            "fpd_markers_count": fpd_count,
+            "protected_principal_amount": round(protected, 2),
+            "by_risk_level": by_level,
+            "by_action": by_action,
+            "holds_by_status": holds_by_status,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "max_records": self.max_records,
+                "events": [e.to_dict() for e in self._events],
+                "assessments": [self._assessments[aid].to_dict() for aid in self._assessment_order],
+                "holds": [self._holds[hid].to_dict() for hid in self._hold_order],
+                "fpd_identifiers": sorted(self._fpd_identifiers),
+            }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> BnplFraudStore:
+        store = cls(max_records=int(payload.get("max_records", 5000)))
+        for raw_ev in payload.get("events", []):
+            store.record_event(BnplApplicationEvent.from_dict(raw_ev))
+        for raw_ass in payload.get("assessments", []):
+            store.record_assessment(BnplAssessment.from_dict(raw_ass))
+        for raw_hold in payload.get("holds", []):
+            store.record_hold(InstallmentPlanHold.from_dict(raw_hold))
+        for ident in payload.get("fpd_identifiers", []):
+            store.mark_first_payment_default(str(ident))
+        return store
+
+    def save(self, path: str | Path) -> Path:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
+        return target
+
+    @classmethod
+    def load(cls, path: str | Path) -> BnplFraudStore:
+        source = Path(path)
+        if not source.exists():
+            return cls()
+        return cls.from_dict(json.loads(source.read_text(encoding="utf-8")))
