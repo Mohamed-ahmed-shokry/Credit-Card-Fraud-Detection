@@ -1091,6 +1091,28 @@ flowchart LR
 - **API, Metrics & CLI**: FastAPI exposes `POST /v1/automation/correlate-card-testing` and `fraud_automation_bridge_card_testing_correlations_total`; Typer CLI exposes `automation-correlate-card-testing` and surfaces `Card-Testing Corr.` in `automation-summary`.
 
 
+## Phase 61 — Promo, Referral & Loyalty Points Abuse Defense Engine
+
+Phase 61 delivers an in-process, zero-external-dependency Promo, Referral & Loyalty Points Abuse Defense Engine (`promo_abuse.py`) that detects multi-account coupon farming, promo redemption velocity spikes, self-referral/mutual referral rings, bonus harvesting on fresh accounts, and loyalty points liquidation bursts, applying reversible loyalty wallet freezes and escalating high-risk incidents to `CaseManager`.
+
+```mermaid
+flowchart LR
+    Evt["PromoActivityEvent\n(Account, Event Type, Code, Referrer, Device, IP)"] --> Farm["CouponFarmingAnalyzer"]
+    Evt --> Ref["ReferralRingAnalyzer"]
+    Evt --> Loy["LoyaltyLiquidationAnalyzer"]
+    Farm --> Eng["PromoAbuseDefenseEngine\n(Noisy-OR Scoring + Wallet Freezes)"]
+    Ref --> Eng
+    Loy --> Eng
+    Eng -->|"FREEZE_WALLET /\nFORFEIT_AND_ESCALATE"| Frz["LoyaltyWalletFreeze\n(ACTIVE -> RELEASED / FORFEITED)"]
+    Eng --> Cases["CaseManager"]
+    Eng --> Bus["EventBus\n(PROMO_ABUSE_* / LOYALTY_WALLET_*)"]
+    Eng --> Store["PromoAbuseStore\n(/v1/promo-abuse/* & CLI)"]
+```
+
+- **Analyzers (`CouponFarmingAnalyzer`, `ReferralRingAnalyzer`, `LoyaltyLiquidationAnalyzer`)**: Detect `MULTI_ACCOUNT_COUPON_FARMING`, `PROMO_VELOCITY_SPIKE`, `SELF_OR_MUTUAL_REFERRAL_RING`, `REFERRAL_BONUS_HARVESTING`, and `LOYALTY_LIQUIDATION_BURST`.
+- **Store, EventBus, API & CLI**: `PromoAbuseStore` maintains thread-safe activity, assessment, and wallet-freeze ledgers with capacity eviction and JSON persistence; `PromoAbuseDefenseEngine` escalates `HIGH`/`CRITICAL` abuse to `CaseManager` and emits `PROMO_ABUSE_EVALUATED`, `PROMO_ABUSE_DETECTED`, `LOYALTY_WALLET_FROZEN`, and `LOYALTY_WALLET_RESOLVED`; FastAPI exposes `/v1/promo-abuse/*` endpoints and Prometheus counters (`fraud_promo_abuse_evaluations_total`, `fraud_promo_abuse_signals_total`, `fraud_promo_abuse_freezes_total`); Typer CLI exposes `promo-abuse-evaluate`, `promo-abuse-freeze-resolve`, and `promo-abuse-summary`.
+
+
 ## Extension guidance
 
 
