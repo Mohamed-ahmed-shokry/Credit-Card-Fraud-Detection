@@ -70,6 +70,14 @@ from fraud_detection.automation_bridge import (
     BridgeRuleAction,
     CrossEngineAutomationBridge,
 )
+from fraud_detection.bnpl_fraud import (
+    BnplApplicationEvent,
+    BnplDefenseAction,
+    BnplFraudDefenseEngine,
+    BnplFraudStore,
+    BnplPlanType,
+    BnplRiskLevel,
+)
 from fraud_detection.card_testing import (
     AuthOutcome,
     AuthProbeEvent,
@@ -12576,6 +12584,142 @@ def promo_abuse_summary(
         typer.echo(f"  Assessments:     {summary_data['total_assessments']}")
         typer.echo(f"  Wallet Freezes:  {summary_data['total_freezes']}")
         typer.echo(f"  Protected Value: {summary_data['protected_promo_value']:.2f}")
+        for level_key, cnt in summary_data["by_risk_level"].items():
+            typer.echo(f"    {level_key:16s}: {cnt}")
+    else:
+        typer.echo(json.dumps(summary_data, indent=2))
+
+
+def _load_bnpl_state(store_file: Path) -> tuple[BnplFraudDefenseEngine, BnplFraudStore]:
+    if store_file.exists():
+        try:
+            raw = json.loads(store_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            _abort(f"Failed to read BNPL store '{store_file}': {exc}")
+        if not isinstance(raw, dict):
+            _abort(f"BNPL store '{store_file}' must contain a JSON object.")
+        store = BnplFraudStore.load(store_file)
+    else:
+        store = BnplFraudStore()
+    return BnplFraudDefenseEngine(store=store), store
+
+
+@app.command("bnpl-evaluate")
+def bnpl_evaluate(
+    borrower_id: Annotated[str, typer.Option("--borrower", help="Borrower account identifier.")],
+    merchant_id: Annotated[str, typer.Option("--merchant", help="Merchant identifier.")],
+    principal_amount: Annotated[float, typer.Option("--amount", help="BNPL principal amount.")],
+    plan_type: Annotated[
+        BnplPlanType, typer.Option("--plan-type", help="BNPL plan type.")
+    ] = BnplPlanType.PAY_IN_4,
+    merchant_category: Annotated[
+        str, typer.Option("--category", help="Merchant category.")
+    ] = "general",
+    device_id: Annotated[str, typer.Option("--device", help="Device identifier.")] = "",
+    ip_address: Annotated[str, typer.Option("--ip", help="Client IP address.")] = "",
+    account_age_hours: Annotated[
+        float, typer.Option("--account-age-hours", help="Account age in hours.")
+    ] = 720.0,
+    credit_limit: Annotated[
+        float, typer.Option("--credit-limit", help="Borrower credit limit.")
+    ] = 1500.0,
+    prior_fpd: Annotated[
+        bool, typer.Option("--prior-fpd", help="Flag borrower as having prior FPD.")
+    ] = False,
+    tenant_id: Annotated[
+        str, typer.Option("--tenant", "-t", help="Tenant identifier.")
+    ] = "default",
+    store_file: Annotated[
+        Path,
+        typer.Option("--store-file", "-s", help="Path to BNPL state JSON file."),
+    ] = Path("bnpl_fraud_store.json"),
+    output_format: Annotated[
+        str, typer.Option("--format", "-f", help="Output format (table or json).")
+    ] = "table",
+) -> None:
+    """Evaluate a BNPL installment application for loan stacking and FPD risk."""
+    engine, store = _load_bnpl_state(store_file)
+    try:
+        event = BnplApplicationEvent(
+            borrower_id=borrower_id,
+            merchant_id=merchant_id,
+            principal_amount=principal_amount,
+            plan_type=plan_type,
+            merchant_category=merchant_category,
+            device_id=device_id,
+            ip_address=ip_address,
+            account_age_hours=account_age_hours,
+            credit_limit=credit_limit,
+            prior_fpd_flag=prior_fpd,
+            tenant_id=tenant_id,
+        )
+    except ValueError as exc:
+        _abort(str(exc))
+    assessment = engine.evaluate_application(event)
+    store.save(store_file)
+    if output_format.lower() == "table":
+        typer.echo(f"BNPL Assessment {assessment.assessment_id}:")
+        typer.echo(f"  Risk Score: {assessment.risk_score:.4f}")
+        typer.echo(f"  Risk Level: {BnplRiskLevel(assessment.risk_level).value}")
+        typer.echo(f"  Action:     {BnplDefenseAction(assessment.action).value}")
+        if assessment.hold_id:
+            typer.echo(f"  Hold ID:    {assessment.hold_id}")
+    else:
+        typer.echo(json.dumps(assessment.to_dict(), indent=2))
+
+
+@app.command("bnpl-hold-resolve")
+def bnpl_hold_resolve(
+    hold_id: Annotated[str, typer.Option("--hold-id", help="Installment plan hold ID.")],
+    outcome: Annotated[
+        str,
+        typer.Option("--outcome", help="Resolution outcome (released or confirmed_fpd_cancelled)."),
+    ],
+    note: Annotated[str, typer.Option("--note", help="Audit note.")] = "",
+    store_file: Annotated[
+        Path,
+        typer.Option("--store-file", "-s", help="Path to BNPL state JSON file."),
+    ] = Path("bnpl_fraud_store.json"),
+    output_format: Annotated[
+        str, typer.Option("--format", "-f", help="Output format (table or json).")
+    ] = "table",
+) -> None:
+    """Resolve an active BNPL installment plan hold."""
+    engine, store = _load_bnpl_state(store_file)
+    try:
+        hold = engine.resolve_hold(hold_id, outcome=outcome, note=note)
+    except (KeyError, ValueError) as exc:
+        _abort(str(exc))
+    store.save(store_file)
+    if output_format.lower() == "table":
+        typer.echo(f"Installment Plan Hold {hold.hold_id}: {hold.status}")
+        if hold.resolution_note:
+            typer.echo(f"  Note: {hold.resolution_note}")
+    else:
+        typer.echo(json.dumps(hold.to_dict(), indent=2))
+
+
+@app.command("bnpl-summary")
+def bnpl_summary(
+    tenant_id: Annotated[
+        str | None, typer.Option("--tenant", "-t", help="Optional tenant filter.")
+    ] = None,
+    store_file: Annotated[
+        Path,
+        typer.Option("--store-file", "-s", help="Path to BNPL state JSON file."),
+    ] = Path("bnpl_fraud_store.json"),
+    output_format: Annotated[
+        str, typer.Option("--format", "-f", help="Output format (table or json).")
+    ] = "table",
+) -> None:
+    """Display summary metrics of BNPL stacking/FPD evaluations and installment holds."""
+    _, store = _load_bnpl_state(store_file)
+    summary_data = store.summary(tenant_id=tenant_id)
+    if output_format.lower() == "table":
+        typer.echo("BNPL & Installment Stacking Defense Summary:")
+        typer.echo(f"  Assessments:         {summary_data['total_assessments']}")
+        typer.echo(f"  Installment Holds:   {summary_data['total_holds']}")
+        typer.echo(f"  Protected Principal: {summary_data['protected_principal_amount']:.2f}")
         for level_key, cnt in summary_data["by_risk_level"].items():
             typer.echo(f"    {level_key:16s}: {cnt}")
     else:
