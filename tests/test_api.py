@@ -1973,7 +1973,7 @@ def test_circuit_breaker_api_routing_and_health(
     mock_model.feature_names = model.feature_names
     mock_model.predict_probabilities.side_effect = RuntimeError("simulated model crash")
 
-    cb = CircuitBreaker(failure_threshold=2, recovery_timeout=0.08)
+    cb = CircuitBreaker(failure_threshold=2, recovery_timeout=0.5)
     app = create_app(
         model=mock_model,
         circuit_breaker=cb,
@@ -2010,7 +2010,7 @@ def test_circuit_breaker_api_routing_and_health(
         assert "fraud_circuit_breaker_state 2.0" in m.text
         assert "fraud_circuit_breaker_tripped_total 1.0" in m.text
 
-        time.sleep(0.1)
+        time.sleep(0.55)
         mock_model.predict_probabilities.side_effect = None
         mock_model.predict_probabilities.return_value = np.array([0.05])
 
