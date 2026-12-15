@@ -1152,6 +1152,24 @@ flowchart LR
 - **Store, EventBus, API & CLI**: `BnplFraudStore` maintains thread-safe application, assessment, hold, and FPD-marker ledgers with capacity eviction and JSON persistence; `BnplFraudDefenseEngine` escalates `HIGH`/`CRITICAL` applications to `CaseManager` and emits `BNPL_APPLICATION_EVALUATED`, `BNPL_ABUSE_DETECTED`, `BNPL_PLAN_HELD`, and `BNPL_HOLD_RESOLVED`; FastAPI exposes `/v1/bnpl/*` endpoints and Prometheus counters (`fraud_bnpl_evaluations_total`, `fraud_bnpl_signals_total`, `fraud_bnpl_holds_total`); Typer CLI exposes `bnpl-evaluate`, `bnpl-hold-resolve`, and `bnpl-summary`.
 
 
+## Phase 64 — BNPL Installment Stacking & FPD ↔ Synthetic Identity & SOAR Cross-Engine Automation Bridge Integration
+
+Phase 64 connects `BnplFraudDefenseEngine` (Phase 63) into `CrossEngineAutomationBridge` (Phase 56), `UnifiedRiskOrchestrator` (Phase 53), and `SoarEngine` (Phase 54) over `EventBus` so confirmed BNPL installment stacking and synthetic-borrower first-payment default (FPD) rings automatically correlate into compound `BNPL_STACKING_TO_SYNTHETIC_FPD_RING` risk assessments, protective installment plan holds, and reversible SOAR containment.
+
+```mermaid
+flowchart LR
+    BNPL["BnplFraudDefenseEngine\n(Phase 63)"] -->|"BNPL_ABUSE_DETECTED\nBNPL_PLAN_HELD"| Bus["EventBus"]
+    Bus --> Bridge["CrossEngineAutomationBridge\n(Cooldown + Zero-Recursion Guard)"]
+    Bridge -->|"Ensure Protective\nInstallmentPlanHold"| BNPL
+    Bridge -->|"Ingest BNPL_FRAUD + SYNTHETIC_IDENTITY\nDomainRiskSignals"| Orch["UnifiedRiskOrchestrator\n(BNPL_STACKING_TO_SYNTHETIC_FPD_RING)"]
+    Bridge -->|"Execute Containment Playbook"| Soar["SoarEngine\n(Phase 54)"]
+```
+
+- **Orchestrator Extensions (`risk_orchestrator.py`)**: Adds `RiskDomain.BNPL_FRAUD` (default weight `1.10`) and `CrossSignalPattern.BNPL_STACKING_TO_SYNTHETIC_FPD_RING` when BNPL stacking/FPD risk correlates with synthetic identity, first-party fraud, or ATO signals.
+- **Automation Bridge Extensions (`automation_bridge.py`)**: Adds `BridgeRuleAction.CORRELATE_BNPL_FPD_RING`, `BridgePolicy` toggles (`auto_forward_bnpl_signals`, `auto_hold_bnpl_plans`), `bnpl_correlations_count` summary counter, `EventBus` listeners for `BNPL_ABUSE_DETECTED` and `BNPL_PLAN_HELD`, and `correlate_bnpl_incident(...)` with per-borrower cooldowns, zero-recursion guard, protective `InstallmentPlanHold` placement/reuse, and SOAR containment execution.
+- **API, Metrics & CLI**: FastAPI exposes `POST /v1/automation/correlate-bnpl` and `fraud_automation_bridge_bnpl_correlations_total`; Typer CLI exposes `automation-correlate-bnpl` and surfaces `BNPL Corr.` in `automation-summary`.
+
+
 ## Extension guidance
 
 
