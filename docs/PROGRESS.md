@@ -9,7 +9,7 @@
 - [x] Task 1: Define Phase 64 roadmap, initialize `docs/PROGRESS.md`, and stabilize flaky `test_circuit_breaker_api_routing_and_health`.
 - [x] Task 2: Add `RiskDomain.BNPL_FRAUD` and `CrossSignalPattern.BNPL_STACKING_TO_SYNTHETIC_FPD_RING` in `src/fraud_detection/risk_orchestrator.py` + unit tests in `tests/test_risk_orchestrator.py`.
 - [x] Task 3: Extend `BridgeRuleAction`, `BridgePolicy`, `AutomationBridgeStore`, and `CrossEngineAutomationBridge` in `src/fraud_detection/automation_bridge.py` for BNPL ↔ Orchestrator ↔ SOAR correlation + unit tests in `tests/test_automation_bridge.py`.
-- [ ] Task 4: Wire `bnpl_engine` into `CrossEngineAutomationBridge`, add `POST /v1/automation/correlate-bnpl`, policy flags, and Prometheus counter in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
+- [x] Task 4: Wire `bnpl_engine` into `CrossEngineAutomationBridge`, add `POST /v1/automation/correlate-bnpl`, policy flags, and Prometheus counter in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
 - [ ] Task 5: Add `automation-correlate-bnpl` CLI command and `automation-summary` correlation output in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
 - [ ] Task 6: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`) and verify Completion Gate with 100% Green CI.
 
@@ -19,7 +19,7 @@
 | AC-1 (CI Circuit Breaker Test Stabilization) | PASSED | `tests/test_api.py::test_circuit_breaker_api_routing_and_health` widened to `recovery_timeout=0.5` (`time.sleep(0.55)`), verified passing (`1 passed`) |
 | AC-2 (Orchestrator Domain & Pattern) | PASSED | `RiskDomain.BNPL_FRAUD` and `CrossSignalPattern.BNPL_STACKING_TO_SYNTHETIC_FPD_RING` verified in `tests/test_risk_orchestrator.py` (`11 passed`) |
 | AC-3 (Automation Bridge Correlation & EventBus) | PASSED | `CrossEngineAutomationBridge` BNPL correlation, protective holds, cooldowns, and EventBus handlers verified in `tests/test_automation_bridge.py` (`8 passed`, `99.86%` branch coverage on `automation_bridge.py`) |
-| AC-4 (REST API & Metrics) | PENDING | — |
+| AC-4 (REST API & Metrics) | PASSED | `POST /v1/automation/correlate-bnpl`, live `/v1/bnpl/evaluate` EventBus cascade, policy toggles, 500 error branch, and `fraud_automation_bridge_bnpl_correlations_total` verified in `tests/test_api.py` (`1 passed`) |
 | AC-5 (CLI Workflows) | PENDING | — |
 | AC-6 (All CI-Parity Checks & Remote CI Green) | PENDING | — |
 
