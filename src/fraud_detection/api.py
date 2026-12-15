@@ -10231,6 +10231,17 @@ def create_app(
             )
             if pa_corr_c is not None:
                 pa_corr_c.labels(tenant_id=record.tenant_id).inc()
+        if (
+            BridgeRuleAction(record.action) is BridgeRuleAction.CORRELATE_BNPL_FPD_RING
+            and BridgeDispatchStatus(record.status) is BridgeDispatchStatus.EXECUTED
+        ):
+            bnpl_corr_c = getattr(
+                request.app.state,
+                "automation_bridge_bnpl_correlations_counter",
+                None,
+            )
+            if bnpl_corr_c is not None:
+                bnpl_corr_c.labels(tenant_id=record.tenant_id).inc()
 
     @application.get(
         "/v1/automation/status",
@@ -10394,6 +10405,36 @@ def create_app(
             risk_score=payload.risk_score,
             tenant_id=payload.tenant_id,
             source_event_type="api.manual_promo_abuse_correlation",
+        )
+        _record_automation_metrics(request, record)
+        return _automation_dispatch_to_response(record)
+
+    @application.post(
+        "/v1/automation/correlate-bnpl",
+        response_model=AutomationDispatchResponse,
+        responses={500: {"description": "Automation bridge not initialized."}},
+        tags=["automation_bridge"],
+    )
+    async def automation_correlate_bnpl_endpoint(
+        payload: AutomationBnplCorrelateRequest,
+        request: Request,
+    ) -> AutomationDispatchResponse | JSONResponse:
+        """Correlate BNPL stacking/FPD with installment hold, Orchestrator, and SOAR."""
+        bridge: CrossEngineAutomationBridge | None = getattr(
+            request.app.state, "automation_bridge", None
+        )
+        if bridge is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Automation bridge not initialized."},
+            )
+        record = bridge.correlate_bnpl_incident(
+            borrower_id=payload.borrower_id,
+            merchant_id=payload.merchant_id,
+            principal_amount=payload.principal_amount,
+            risk_score=payload.risk_score,
+            tenant_id=payload.tenant_id,
+            source_event_type="api.manual_bnpl_correlation",
         )
         _record_automation_metrics(request, record)
         return _automation_dispatch_to_response(record)
