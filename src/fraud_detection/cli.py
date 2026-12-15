@@ -12203,6 +12203,55 @@ def automation_correlate_promo_abuse(
         typer.echo(json.dumps(record.to_dict(), indent=2))
 
 
+@app.command("automation-correlate-bnpl")
+def automation_correlate_bnpl(
+    borrower_id: Annotated[str, typer.Option("--borrower", help="Suspected BNPL borrower ID.")],
+    merchant_id: Annotated[str, typer.Option("--merchant", help="Merchant identifier.")] = (
+        "unknown"
+    ),
+    principal_amount: Annotated[
+        float, typer.Option("--principal", help="Installment principal amount.")
+    ] = 0.0,
+    score: Annotated[float, typer.Option("--score", help="BNPL risk score (0-1).")] = 0.87,
+    tenant_id: Annotated[str, typer.Option("--tenant-id", "-t", help="Tenant identifier.")] = (
+        "default"
+    ),
+    store_file: Annotated[
+        Path,
+        typer.Option("--store-file", "-s", help="Path to automation bridge state JSON file."),
+    ] = Path("automation_bridge_store.json"),
+    output_format: Annotated[
+        str, typer.Option("--format", "-f", help="Output format (table or json).")
+    ] = "table",
+) -> None:
+    """Correlate BNPL stacking/FPD with installment hold, Orchestrator, and SOAR."""
+    if not 0.0 <= score <= 1.0:
+        _abort("score must be between 0.0 and 1.0")
+    if principal_amount < 0.0:
+        _abort("principal must be non-negative")
+    bridge, store = _load_automation_state(store_file)
+    record = bridge.correlate_bnpl_incident(
+        borrower_id=borrower_id,
+        merchant_id=merchant_id,
+        principal_amount=principal_amount,
+        risk_score=score,
+        tenant_id=tenant_id,
+        source_event_type="cli.automation_correlate_bnpl",
+    )
+    _save_automation_state(store, store_file)
+    if output_format.lower() == "table":
+        typer.echo(f"Dispatch ID:       {record.dispatch_id}")
+        typer.echo(f"Borrower:          {record.entity_id}")
+        typer.echo(f"Action:            {BridgeRuleAction(record.action).value}")
+        typer.echo(f"Status:            {BridgeDispatchStatus(record.status).value}")
+        typer.echo(f"SOAR Execution:    {record.soar_execution_id or 'none'}")
+        typer.echo(f"Installment Hold:  {record.metadata.get('plan_hold_id') or 'none'}")
+        patterns = record.metadata.get("patterns_detected", [])
+        typer.echo(f"Patterns Detected: {', '.join(patterns) if patterns else 'none'}")
+    else:
+        typer.echo(json.dumps(record.to_dict(), indent=2))
+
+
 def _load_app_scam_state(store_file: Path) -> tuple[AppScamDefenseEngine, AppScamStore]:
     if store_file.exists():
         try:
