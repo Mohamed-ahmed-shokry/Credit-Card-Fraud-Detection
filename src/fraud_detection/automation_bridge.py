@@ -327,6 +327,12 @@ class AutomationBridgeStore:
                 if BridgeRuleAction(rec.action) is BridgeRuleAction.CORRELATE_PROMO_ABUSE_RING
                 and BridgeDispatchStatus(rec.status) is BridgeDispatchStatus.EXECUTED
             )
+            bnpl_correlations = sum(
+                1
+                for rec in self._dispatches.values()
+                if BridgeRuleAction(rec.action) is BridgeRuleAction.CORRELATE_BNPL_FPD_RING
+                and BridgeDispatchStatus(rec.status) is BridgeDispatchStatus.EXECUTED
+            )
             return {
                 "dispatch_count": len(self._dispatches),
                 "soar_triggered_count": soar_triggered,
@@ -334,6 +340,7 @@ class AutomationBridgeStore:
                 "app_scam_correlations_count": app_scam_correlations,
                 "card_testing_correlations_count": card_testing_correlations,
                 "promo_abuse_correlations_count": promo_abuse_correlations,
+                "bnpl_correlations_count": bnpl_correlations,
                 "by_status": by_status,
                 "by_action": by_action,
             }
