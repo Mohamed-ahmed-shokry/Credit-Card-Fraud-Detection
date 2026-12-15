@@ -11936,6 +11936,7 @@ def _load_automation_state(
                 mule_engine=mule,
                 card_testing_engine=card_testing,
                 promo_abuse_engine=PromoAbuseDefenseEngine(),
+                bnpl_engine=BnplFraudDefenseEngine(),
             ),
             store,
         )
@@ -11955,6 +11956,7 @@ def _load_automation_state(
             mule_engine=mule,
             card_testing_engine=card_testing,
             promo_abuse_engine=PromoAbuseDefenseEngine(),
+            bnpl_engine=BnplFraudDefenseEngine(),
         ),
         store,
     )
