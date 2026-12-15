@@ -12064,6 +12064,7 @@ def automation_summary(
         typer.echo(f"  APP Scam Correlations:{summary_data['app_scam_correlations_count']:>2}")
         typer.echo(f"  Card-Testing Corr.:   {summary_data['card_testing_correlations_count']}")
         typer.echo(f"  Promo Abuse Corr.:    {summary_data['promo_abuse_correlations_count']}")
+        typer.echo(f"  BNPL Corr.:           {summary_data['bnpl_correlations_count']}")
         for status_key, cnt in summary_data["by_status"].items():
             typer.echo(f"    {status_key:22s}: {cnt}")
     else:
