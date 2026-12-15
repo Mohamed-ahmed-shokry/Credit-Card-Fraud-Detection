@@ -12293,3 +12293,98 @@ def test_bnpl_cli_error_branches(tmp_path: Path) -> None:
     nondict = tmp_path / "nondict_bnpl.json"
     nondict.write_text("[]", encoding="utf-8")
     assert runner.invoke(app, ["bnpl-summary", "-s", str(nondict)]).exit_code == 2
+
+
+def test_automation_correlate_bnpl_cli_and_summary(tmp_path: Path) -> None:
+    """Validate automation-correlate-bnpl (table/json/errors) and automation-summary."""
+    store_file = tmp_path / "automation_bnpl.json"
+
+    # Validation errors
+    bad_score = runner.invoke(
+        app,
+        [
+            "automation-correlate-bnpl",
+            "--borrower",
+            "b-err",
+            "--score",
+            "1.5",
+            "-s",
+            str(store_file),
+        ],
+    )
+    assert bad_score.exit_code == 2
+
+    bad_principal = runner.invoke(
+        app,
+        [
+            "automation-correlate-bnpl",
+            "--borrower",
+            "b-err",
+            "--principal",
+            "-50",
+            "-s",
+            str(store_file),
+        ],
+    )
+    assert bad_principal.exit_code == 2
+
+    # Table output on cold-start store
+    res_tbl = runner.invoke(
+        app,
+        [
+            "automation-correlate-bnpl",
+            "--borrower",
+            "borrower-cli-1",
+            "--merchant",
+            "merch-cli-1",
+            "--principal",
+            "1450.0",
+            "--score",
+            "0.91",
+            "-t",
+            "tenant-bnpl-cli",
+            "-s",
+            str(store_file),
+            "-f",
+            "table",
+        ],
+    )
+    assert res_tbl.exit_code == 0, res_tbl.output
+    assert "correlate_bnpl_fpd_ring" in res_tbl.stdout
+    assert "Installment Hold:" in res_tbl.stdout
+    assert "bph_" in res_tbl.stdout
+
+    # JSON output on warm-start store
+    res_json = runner.invoke(
+        app,
+        [
+            "automation-correlate-bnpl",
+            "--borrower",
+            "borrower-cli-2",
+            "--merchant",
+            "merch-cli-2",
+            "--principal",
+            "980.0",
+            "--score",
+            "0.88",
+            "-s",
+            str(store_file),
+            "-f",
+            "json",
+        ],
+    )
+    assert res_json.exit_code == 0, res_json.output
+    payload = json.loads(res_json.stdout)
+    assert payload["action"] == "correlate_bnpl_fpd_ring"
+    assert payload["status"] == "executed"
+    assert payload["metadata"]["plan_hold_id"] is not None
+    assert "bnpl_stacking_to_synthetic_fpd_ring" in payload["metadata"]["patterns_detected"]
+
+    # Summary reports BNPL Corr. in table and JSON
+    sum_tbl = runner.invoke(app, ["automation-summary", "-s", str(store_file), "-f", "table"])
+    assert sum_tbl.exit_code == 0, sum_tbl.output
+    assert "BNPL Corr.:" in sum_tbl.stdout
+
+    sum_json = runner.invoke(app, ["automation-summary", "-s", str(store_file), "-f", "json"])
+    assert sum_json.exit_code == 0, sum_json.output
+    assert json.loads(sum_json.stdout)["bnpl_correlations_count"] == 2
