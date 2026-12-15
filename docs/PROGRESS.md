@@ -1,49 +1,40 @@
-# Phase 63 Progress Record
+# Phase 64 Progress Record
 
 ### Overview
-- **Phase**: Phase 63 — Buy Now Pay Later (BNPL) & Installment Stacking / First-Payment Default Defense Engine
-- **Branch**: `phase/bnpl-installment-stacking-defense` (stacked on `phase/promo-abuse-bridge-correlation` at `c4a176c`)
-- **Status**: Completed
+- **Phase**: Phase 64 — BNPL Installment Stacking & FPD ↔ Synthetic Identity & SOAR Cross-Engine Automation Bridge Integration (+ CI Circuit Breaker Stabilization)
+- **Branch**: `phase/bnpl-bridge-correlation` (stacked on `phase/bnpl-installment-stacking-defense` at `0531754`)
+- **Status**: In Progress
 
 ## Task Status
-- [x] Task 1: Define Phase 63 roadmap & initialize `docs/PROGRESS.md`.
-- [x] Task 2: Create `src/fraud_detection/bnpl_fraud.py` domain enums and data models + unit tests in `tests/test_bnpl_fraud.py`.
-- [x] Task 3: Implement `LoanStackingAnalyzer`, `FirstPaymentDefaultAnalyzer`, and `ResalableGoodsAnalyzer` + unit tests.
-- [x] Task 4: Implement `BnplFraudStore` and `BnplFraudDefenseEngine` (scoring, installment holds, resolution, `CaseManager` escalation) + unit tests.
-- [x] Task 5: Register `BNPL_APPLICATION_EVALUATED`, `BNPL_ABUSE_DETECTED`, `BNPL_PLAN_HELD`, and `BNPL_HOLD_RESOLVED` events in `src/fraud_detection/events.py` and wire `EventBus` into `BnplFraudDefenseEngine` + tests.
-- [x] Task 6: Wire `BnplFraudDefenseEngine` into `create_app`, add `/v1/bnpl/*` REST endpoints and Prometheus counters in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
-- [x] Task 7: Add `bnpl-evaluate`, `bnpl-hold-resolve`, and `bnpl-summary` CLI commands in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
-- [x] Task 8: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`) and verify Completion Gate with 100% Green CI.
+- [ ] Task 1: Define Phase 64 roadmap, initialize `docs/PROGRESS.md`, and stabilize flaky `test_circuit_breaker_api_routing_and_health`.
+- [ ] Task 2: Add `RiskDomain.BNPL_FRAUD` and `CrossSignalPattern.BNPL_STACKING_TO_SYNTHETIC_FPD_RING` in `src/fraud_detection/risk_orchestrator.py` + unit tests in `tests/test_risk_orchestrator.py`.
+- [ ] Task 3: Extend `BridgeRuleAction`, `BridgePolicy`, `AutomationBridgeStore`, and `CrossEngineAutomationBridge` in `src/fraud_detection/automation_bridge.py` for BNPL ↔ Orchestrator ↔ SOAR correlation + unit tests in `tests/test_automation_bridge.py`.
+- [ ] Task 4: Wire `bnpl_engine` into `CrossEngineAutomationBridge`, add `POST /v1/automation/correlate-bnpl`, policy flags, and Prometheus counter in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
+- [ ] Task 5: Add `automation-correlate-bnpl` CLI command and `automation-summary` correlation output in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
+- [ ] Task 6: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`) and verify Completion Gate with 100% Green CI.
 
 ## Acceptance Criteria Status
 | Criterion | Status | Evidence |
 |-----------|--------|----------|
-| AC-1 (Domain Models & Taxonomies) | PASSED | `BnplPlanType`, `BnplSignalType`, `BnplRiskLevel`, `BnplDefenseAction`, `InstallmentHoldStatus`, `BnplApplicationEvent`, `BnplRiskSignal`, `InstallmentPlanHold`, `BnplAssessment` verified in `tests/test_bnpl_fraud.py` |
-| AC-2 (BNPL & FPD Analyzers) | PASSED | `LoanStackingAnalyzer`, `FirstPaymentDefaultAnalyzer`, and `ResalableGoodsAnalyzer` verified across all 5 signal types in `tests/test_bnpl_fraud.py` |
-| AC-3 (Store, Installment Holds & Defense Engine) | PASSED | `BnplFraudStore` and `BnplFraudDefenseEngine` achieved `98.57%` branch coverage (393 stmts) across eviction, FPD markers, holds, resolution, and `CaseManager` escalation |
-| AC-4 (EventBus Streaming) | PASSED | `BNPL_APPLICATION_EVALUATED`, `BNPL_ABUSE_DETECTED`, `BNPL_PLAN_HELD`, and `BNPL_HOLD_RESOLVED` registered in `events.py` and verified live in `tests/test_bnpl_fraud.py` |
-| AC-5 (REST API & Metrics) | PASSED | `/v1/bnpl/*` endpoints and Prometheus counters (`fraud_bnpl_evaluations_total`, `fraud_bnpl_signals_total`, `fraud_bnpl_holds_total`) verified in `tests/test_api.py` (2 passed) |
-| AC-6 (CLI Workflows) | PASSED | `bnpl-evaluate`, `bnpl-hold-resolve`, and `bnpl-summary` verified in `tests/test_cli.py` (2 passed) and live `fraud-detect.exe` E2E run (`bph_*` hold resolved) |
-| AC-7 (All CI-Parity Checks & Remote CI Green) | PASSED | Full local CI (`ruff format`, `ruff check`, `mypy`, `pip_audit`, `1310 passed` at `97.32%` branch coverage, `build`, `twine check`) and remote GitHub Actions CI run `47459989131` (`Python 3.12`, `Python 3.14`, `Signed artifact admission`, `Container`) passed 100% |
+| AC-1 (CI Circuit Breaker Test Stabilization) | PENDING | — |
+| AC-2 (Orchestrator Domain & Pattern) | PENDING | — |
+| AC-3 (Automation Bridge Correlation & EventBus) | PENDING | — |
+| AC-4 (REST API & Metrics) | PENDING | — |
+| AC-5 (CLI Workflows) | PENDING | — |
+| AC-6 (All CI-Parity Checks & Remote CI Green) | PENDING | — |
 
 ## CI & Validation Log
 | Check | Command / Run ID | Status |
 |---|---|---|
-| Baseline format check | `python -m ruff format --check src tests` | PASSED (85 files formatted) |
+| Baseline format check | `python -m ruff format --check src tests` | PASSED (87 files formatted) |
 | Baseline lint | `python -m ruff check src tests` | PASSED (0 issues) |
-| Baseline type check | `python -m mypy src` | PASSED (43 source files, 0 issues) |
-| Base branch remote CI | Run `47235895697` on `phase/promo-abuse-bridge-correlation` | PASSED (100% Green) |
-| Final format check | `python -m ruff format --check src tests` | PASSED (87 files formatted) |
-| Final lint | `python -m ruff check src tests` | PASSED (0 issues) |
-| Final type check | `python -m mypy src` | PASSED (44 source files, 0 issues) |
-| Dependency audit | `python -m pip_audit --skip-editable` | PASSED (0 vulnerabilities) |
-| Full test suite + branch coverage | `python -m pytest --cov=fraud_detection --cov-report=term-missing -q` | PASSED (`1310 passed`, `97.32%` total branch coverage; `bnpl_fraud.py` 98.57%) |
-| Package build & metadata check | `python -m build` & `python -m twine check dist/*` | PASSED (wheel + sdist) |
-| Live CLI E2E | `fraud-detect.exe bnpl-evaluate`, `bnpl-hold-resolve`, `bnpl-summary` | PASSED (`bph_3b9ec8eb3836` resolved) |
-| Remote GitHub Actions CI | Run `47459989131` (Draft PR #48) | PASSED (`Python 3.12`, `Python 3.14`, `Signed artifact admission`, `Container`) |
+| Baseline type check | `python -m mypy src` | PASSED (44 source files, 0 issues) |
+| Baseline dependency audit | `python -m pip_audit --skip-editable` | PASSED (0 vulnerabilities after `filelock` 4.6.1 upgrade in `.venv`) |
+| Base branch remote CI | Run `47461692919` on `phase/bnpl-installment-stacking-defense` | PASSED (100% Green) |
+| Main branch CI audit | Run `47493959629` on `main` | FAILED (`tests/test_api.py::test_circuit_breaker_api_routing_and_health` timing flakiness with 80ms recovery_timeout) |
 
 ## Decision Log
 | Date | Decision | Alternatives Considered | Rationale |
 |---|---|---|---|
-| 2026-12-05 | Select Phase 63: BNPL & Installment Stacking / First-Payment Default Defense Engine | External credit-bureau adapter | BNPL loan stacking and synthetic-borrower first-payment default (FPD) rings are a major modern payments fraud vertical not yet covered by existing engines. Integrates cleanly in-process with `CaseManager`, `EventBus`, REST API, Prometheus metrics, and CLI with zero external dependencies. |
-| 2026-12-05 | Branch `phase/bnpl-installment-stacking-defense` from `phase/promo-abuse-bridge-correlation` (`c4a176c`) and target Draft PR against it | Branching from `origin/main` | Keeps Phase 63 PR diff 100% clean without conflicts across `ROADMAP.md`, `ARCHITECTURE.md`, `README.md`, `api.py`, and `cli.py`, and runs the full CI matrix automatically. |
+| 2026-12-15 | Select Phase 64: BNPL ↔ Synthetic Identity & SOAR Cross-Engine Automation Bridge Integration + CI Circuit Breaker Stabilization | Starting an unrelated standalone engine | Directly continues the established Phase 57→58, 59→60, 61→62, 63→64 cross-engine bridge pattern while fixing the real `main` CI flakiness (`test_circuit_breaker_api_routing_and_health`) observed in run `47493959629`. |
+| 2026-12-15 | Branch `phase/bnpl-bridge-correlation` from `phase/bnpl-installment-stacking-defense` (`0531754`) and target Draft PR against it | Branching from `origin/main` | `BnplFraudDefenseEngine` (Phase 63) lives on `phase/bnpl-installment-stacking-defense`; stacking keeps the PR diff 100% clean without merge conflicts and runs the full CI matrix automatically. |
