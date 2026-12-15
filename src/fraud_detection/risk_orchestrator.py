@@ -80,6 +80,7 @@ class CrossSignalPattern(StrEnum):
     APP_SCAM_TO_MULE_BENEFICIARY = "app_scam_to_mule_beneficiary"
     CARD_TESTING_TO_MERCHANT_BUST_OUT = "card_testing_to_merchant_bust_out"
     PROMO_ABUSE_TO_FIRST_PARTY_RING = "promo_abuse_to_first_party_ring"
+    BNPL_STACKING_TO_SYNTHETIC_FPD_RING = "bnpl_stacking_to_synthetic_fpd_ring"
     MULTI_VECTOR_SYNDICATE = "multi_vector_syndicate"
     ESCALATED_REPEAT_OFFENDER = "escalated_repeat_offender"
 
@@ -319,6 +320,7 @@ class CrossSignalAnalyzer:
         app_scam = domain_scores.get(RiskDomain.APP_SCAM.value, 0.0)
         card_testing = domain_scores.get(RiskDomain.CARD_TESTING.value, 0.0)
         promo_abuse = domain_scores.get(RiskDomain.PROMO_ABUSE.value, 0.0)
+        bnpl_fraud = domain_scores.get(RiskDomain.BNPL_FRAUD.value, 0.0)
         transaction = domain_scores.get(RiskDomain.TRANSACTION.value, 0.0)
 
         if ato >= thr and mule >= thr:
@@ -354,6 +356,12 @@ class CrossSignalAnalyzer:
             rationale.append(
                 f"Promo/loyalty abuse ({promo_abuse:.2f}) + first-party/identity risk "
                 f"({max(first_party, ato, synthetic):.2f}) indicates organized bonus/refund ring"
+            )
+        if bnpl_fraud >= thr and (synthetic >= thr or first_party >= thr or ato >= thr):
+            patterns.append(CrossSignalPattern.BNPL_STACKING_TO_SYNTHETIC_FPD_RING)
+            rationale.append(
+                f"BNPL installment stacking/FPD ({bnpl_fraud:.2f}) + synthetic/first-party risk "
+                f"({max(synthetic, first_party, ato):.2f}) indicates organized BNPL bust-out ring"
             )
 
         elevated_domains = [d for d, s in domain_scores.items() if s >= thr]
