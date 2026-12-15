@@ -2506,6 +2506,26 @@ FastAPI BNPL & FPD Defense REST endpoints:
 - `GET /v1/bnpl/metrics`: Inspect operational BNPL counts, protected principal, and hold statuses.
 - Prometheus metrics: `fraud_bnpl_evaluations_total`, `fraud_bnpl_signals_total`, `fraud_bnpl_holds_total`.
 
+### BNPL Installment Stacking & FPD ↔ Synthetic Identity & SOAR Bridge Correlation (Phase 64)
+
+```bash
+# Correlate a BNPL stacking/FPD ring with installment hold, Orchestrator, and SOAR
+fraud-detect automation-correlate-bnpl \
+  --borrower bor_101 \
+  --merchant merch_elec_1 \
+  --principal 1500.0 \
+  --score 0.92 \
+  --format table
+
+# View bridge summary including BNPL correlations
+fraud-detect automation-summary --format table
+```
+
+FastAPI BNPL Bridge Correlation REST endpoint:
+- `POST /v1/automation/correlate-bnpl`: Correlate a BNPL installment stacking or FPD ring with protective `InstallmentPlanHold`, `UnifiedRiskOrchestrator` (`BNPL_STACKING_TO_SYNTHETIC_FPD_RING`), and `SoarEngine` containment playbooks.
+- `POST /v1/automation/policy`: Supports `auto_forward_bnpl_signals` and `auto_hold_bnpl_plans` runtime policy toggles.
+- Prometheus metric: `fraud_automation_bridge_bnpl_correlations_total`.
+
 ## Reference label-delay analysis
 
 
