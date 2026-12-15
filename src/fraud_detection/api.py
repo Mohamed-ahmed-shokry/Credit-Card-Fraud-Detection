@@ -4001,6 +4001,12 @@ def create_app(
         ["tenant_id"],
         registry=metrics_registry,
     )
+    automation_bridge_bnpl_correlations_counter = Counter(
+        "fraud_automation_bridge_bnpl_correlations_total",
+        "Total BNPL stacking/FPD to synthetic ring correlations executed by the bridge.",
+        ["tenant_id"],
+        registry=metrics_registry,
+    )
     app_scam_evaluations_counter = Counter(
         "fraud_app_scam_evaluations_total",
         "Total Authorized Push Payment (APP) scam evaluations performed.",
@@ -4729,6 +4735,7 @@ def create_app(
             mule_engine=resolved_mule_engine,
             card_testing_engine=resolved_card_testing_engine,
             promo_abuse_engine=resolved_promo_abuse_engine,
+            bnpl_engine=resolved_bnpl_engine,
         )
         resolved_automation_bridge.attach()
         application.state.automation_bridge = resolved_automation_bridge
@@ -4749,6 +4756,9 @@ def create_app(
         )
         application.state.automation_bridge_promo_abuse_correlations_counter = (
             automation_bridge_promo_abuse_correlations_counter
+        )
+        application.state.automation_bridge_bnpl_correlations_counter = (
+            automation_bridge_bnpl_correlations_counter
         )
         resolved_app_scam_engine = app_scam_engine or AppScamDefenseEngine(
             case_manager=application.state.case_manager,
