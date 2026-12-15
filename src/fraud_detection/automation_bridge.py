@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from fraud_detection.bnpl_fraud import BnplFraudDefenseEngine
 from fraud_detection.card_testing import (
     BinThrottleRule,
     CardTestingDefenseEngine,
@@ -396,6 +397,7 @@ class CrossEngineAutomationBridge:
         mule_engine: MuleDetectionEngine | None = None,
         card_testing_engine: CardTestingDefenseEngine | None = None,
         promo_abuse_engine: PromoAbuseDefenseEngine | None = None,
+        bnpl_engine: BnplFraudDefenseEngine | None = None,
         policy: BridgePolicy | None = None,
         store: AutomationBridgeStore | None = None,
     ) -> None:
@@ -406,6 +408,7 @@ class CrossEngineAutomationBridge:
         self.mule_engine = mule_engine
         self.card_testing_engine = card_testing_engine
         self.promo_abuse_engine = promo_abuse_engine
+        self.bnpl_engine = bnpl_engine
         self.policy = policy or BridgePolicy()
         self.store = store or AutomationBridgeStore()
         self._lock = threading.RLock()
@@ -433,6 +436,8 @@ class CrossEngineAutomationBridge:
                 EventType.BIN_THROTTLE_APPLIED,
                 EventType.PROMO_ABUSE_DETECTED,
                 EventType.LOYALTY_WALLET_FROZEN,
+                EventType.BNPL_ABUSE_DETECTED,
+                EventType.BNPL_PLAN_HELD,
             )
             for ev_type in watched:
                 tok = self.event_bus.subscribe(self._on_event, event_type=ev_type)
