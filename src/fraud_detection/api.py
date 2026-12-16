@@ -2819,8 +2819,22 @@ class AutomationPolicyRequest(BaseModel):
     auto_protect_merchant_gateways: bool = True
     auto_forward_promo_abuse_signals: bool = True
     auto_freeze_promo_wallets: bool = True
+    auto_forward_bnpl_signals: bool = True
+    auto_hold_bnpl_plans: bool = True
     min_soar_risk_level: UnifiedRiskLevel = UnifiedRiskLevel.HIGH
     cooldown_seconds: int = Field(default=300, ge=0)
+
+
+class AutomationBnplCorrelateRequest(BaseModel):
+    """Request payload for manually correlating BNPL stacking/FPD with Orchestrator/SOAR."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    borrower_id: str = Field(..., min_length=1)
+    merchant_id: str = Field(default="unknown", min_length=1)
+    principal_amount: float = Field(default=0.0, ge=0.0)
+    risk_score: float = Field(default=0.87, ge=0.0, le=1.0)
+    tenant_id: str = Field(default="default", min_length=1)
 
 
 class AutomationPromoAbuseCorrelateRequest(BaseModel):
@@ -3987,6 +4001,12 @@ def create_app(
         ["tenant_id"],
         registry=metrics_registry,
     )
+    automation_bridge_bnpl_correlations_counter = Counter(
+        "fraud_automation_bridge_bnpl_correlations_total",
+        "Total BNPL stacking/FPD to synthetic ring correlations executed by the bridge.",
+        ["tenant_id"],
+        registry=metrics_registry,
+    )
     app_scam_evaluations_counter = Counter(
         "fraud_app_scam_evaluations_total",
         "Total Authorized Push Payment (APP) scam evaluations performed.",
@@ -4715,6 +4735,7 @@ def create_app(
             mule_engine=resolved_mule_engine,
             card_testing_engine=resolved_card_testing_engine,
             promo_abuse_engine=resolved_promo_abuse_engine,
+            bnpl_engine=resolved_bnpl_engine,
         )
         resolved_automation_bridge.attach()
         application.state.automation_bridge = resolved_automation_bridge
@@ -4735,6 +4756,9 @@ def create_app(
         )
         application.state.automation_bridge_promo_abuse_correlations_counter = (
             automation_bridge_promo_abuse_correlations_counter
+        )
+        application.state.automation_bridge_bnpl_correlations_counter = (
+            automation_bridge_bnpl_correlations_counter
         )
         resolved_app_scam_engine = app_scam_engine or AppScamDefenseEngine(
             case_manager=application.state.case_manager,
@@ -10207,6 +10231,17 @@ def create_app(
             )
             if pa_corr_c is not None:
                 pa_corr_c.labels(tenant_id=record.tenant_id).inc()
+        if (
+            BridgeRuleAction(record.action) is BridgeRuleAction.CORRELATE_BNPL_FPD_RING
+            and BridgeDispatchStatus(record.status) is BridgeDispatchStatus.EXECUTED
+        ):
+            bnpl_corr_c = getattr(
+                request.app.state,
+                "automation_bridge_bnpl_correlations_counter",
+                None,
+            )
+            if bnpl_corr_c is not None:
+                bnpl_corr_c.labels(tenant_id=record.tenant_id).inc()
 
     @application.get(
         "/v1/automation/status",
@@ -10370,6 +10405,36 @@ def create_app(
             risk_score=payload.risk_score,
             tenant_id=payload.tenant_id,
             source_event_type="api.manual_promo_abuse_correlation",
+        )
+        _record_automation_metrics(request, record)
+        return _automation_dispatch_to_response(record)
+
+    @application.post(
+        "/v1/automation/correlate-bnpl",
+        response_model=AutomationDispatchResponse,
+        responses={500: {"description": "Automation bridge not initialized."}},
+        tags=["automation_bridge"],
+    )
+    async def automation_correlate_bnpl_endpoint(
+        payload: AutomationBnplCorrelateRequest,
+        request: Request,
+    ) -> AutomationDispatchResponse | JSONResponse:
+        """Correlate BNPL stacking/FPD with installment hold, Orchestrator, and SOAR."""
+        bridge: CrossEngineAutomationBridge | None = getattr(
+            request.app.state, "automation_bridge", None
+        )
+        if bridge is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Automation bridge not initialized."},
+            )
+        record = bridge.correlate_bnpl_incident(
+            borrower_id=payload.borrower_id,
+            merchant_id=payload.merchant_id,
+            principal_amount=payload.principal_amount,
+            risk_score=payload.risk_score,
+            tenant_id=payload.tenant_id,
+            source_event_type="api.manual_bnpl_correlation",
         )
         _record_automation_metrics(request, record)
         return _automation_dispatch_to_response(record)

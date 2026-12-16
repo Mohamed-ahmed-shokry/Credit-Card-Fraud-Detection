@@ -410,3 +410,31 @@ def test_promo_abuse_to_first_party_ring_cross_signal_pattern() -> None:
         ],
     )
     assert CrossSignalPattern.PROMO_ABUSE_TO_FIRST_PARTY_RING in ato_assessment.patterns_detected
+
+
+def test_bnpl_stacking_to_synthetic_fpd_ring_cross_signal_pattern() -> None:
+    orch = UnifiedRiskOrchestrator()
+    assessment = orch.evaluate_entity(
+        "acct-bnpl-ring-1",
+        signals=[
+            DomainRiskSignal(
+                entity_id="acct-bnpl-ring-1", domain=RiskDomain.BNPL_FRAUD, score=0.89
+            ),
+            DomainRiskSignal(
+                entity_id="acct-bnpl-ring-1", domain=RiskDomain.SYNTHETIC_IDENTITY, score=0.81
+            ),
+        ],
+    )
+    assert CrossSignalPattern.BNPL_STACKING_TO_SYNTHETIC_FPD_RING in assessment.patterns_detected
+    assert assessment.risk_level in {UnifiedRiskLevel.HIGH, UnifiedRiskLevel.CRITICAL}
+    restored = UnifiedRiskAssessment.from_dict(assessment.to_dict())
+    assert CrossSignalPattern.BNPL_STACKING_TO_SYNTHETIC_FPD_RING in restored.patterns_detected
+
+    fp_assessment = orch.evaluate_entity(
+        "acct-bnpl-fp-2",
+        signals=[
+            DomainRiskSignal(entity_id="acct-bnpl-fp-2", domain="bnpl_fraud", score=0.85),
+            DomainRiskSignal(entity_id="acct-bnpl-fp-2", domain=RiskDomain.FIRST_PARTY, score=0.77),
+        ],
+    )
+    assert CrossSignalPattern.BNPL_STACKING_TO_SYNTHETIC_FPD_RING in fp_assessment.patterns_detected

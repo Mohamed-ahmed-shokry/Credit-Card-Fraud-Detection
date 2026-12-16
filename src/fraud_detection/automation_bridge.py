@@ -18,6 +18,11 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from fraud_detection.bnpl_fraud import (
+    BnplFraudDefenseEngine,
+    InstallmentHoldStatus,
+    InstallmentPlanHold,
+)
 from fraud_detection.card_testing import (
     BinThrottleRule,
     CardTestingDefenseEngine,
@@ -67,6 +72,7 @@ class BridgeRuleAction(StrEnum):
     CORRELATE_APP_SCAM_MULE = "correlate_app_scam_mule"
     CORRELATE_CARD_TESTING_MERCHANT = "correlate_card_testing_merchant"
     CORRELATE_PROMO_ABUSE_RING = "correlate_promo_abuse_ring"
+    CORRELATE_BNPL_FPD_RING = "correlate_bnpl_fpd_ring"
 
 
 class BridgeDispatchStatus(StrEnum):
@@ -92,6 +98,8 @@ class BridgePolicy:
     auto_protect_merchant_gateways: bool = True
     auto_forward_promo_abuse_signals: bool = True
     auto_freeze_promo_wallets: bool = True
+    auto_forward_bnpl_signals: bool = True
+    auto_hold_bnpl_plans: bool = True
     min_soar_risk_level: UnifiedRiskLevel | str = UnifiedRiskLevel.HIGH
     cooldown_seconds: int = 300
 
@@ -112,6 +120,8 @@ class BridgePolicy:
             "auto_protect_merchant_gateways": self.auto_protect_merchant_gateways,
             "auto_forward_promo_abuse_signals": self.auto_forward_promo_abuse_signals,
             "auto_freeze_promo_wallets": self.auto_freeze_promo_wallets,
+            "auto_forward_bnpl_signals": self.auto_forward_bnpl_signals,
+            "auto_hold_bnpl_plans": self.auto_hold_bnpl_plans,
             "min_soar_risk_level": UnifiedRiskLevel(self.min_soar_risk_level).value,
             "cooldown_seconds": self.cooldown_seconds,
         }
@@ -137,6 +147,8 @@ class BridgePolicy:
                 payload.get("auto_forward_promo_abuse_signals", True)
             ),
             auto_freeze_promo_wallets=bool(payload.get("auto_freeze_promo_wallets", True)),
+            auto_forward_bnpl_signals=bool(payload.get("auto_forward_bnpl_signals", True)),
+            auto_hold_bnpl_plans=bool(payload.get("auto_hold_bnpl_plans", True)),
             min_soar_risk_level=UnifiedRiskLevel(
                 str(payload.get("min_soar_risk_level", "high")).lower()
             ),
@@ -320,6 +332,12 @@ class AutomationBridgeStore:
                 if BridgeRuleAction(rec.action) is BridgeRuleAction.CORRELATE_PROMO_ABUSE_RING
                 and BridgeDispatchStatus(rec.status) is BridgeDispatchStatus.EXECUTED
             )
+            bnpl_correlations = sum(
+                1
+                for rec in self._dispatches.values()
+                if BridgeRuleAction(rec.action) is BridgeRuleAction.CORRELATE_BNPL_FPD_RING
+                and BridgeDispatchStatus(rec.status) is BridgeDispatchStatus.EXECUTED
+            )
             return {
                 "dispatch_count": len(self._dispatches),
                 "soar_triggered_count": soar_triggered,
@@ -327,6 +345,7 @@ class AutomationBridgeStore:
                 "app_scam_correlations_count": app_scam_correlations,
                 "card_testing_correlations_count": card_testing_correlations,
                 "promo_abuse_correlations_count": promo_abuse_correlations,
+                "bnpl_correlations_count": bnpl_correlations,
                 "by_status": by_status,
                 "by_action": by_action,
             }
@@ -382,6 +401,7 @@ class CrossEngineAutomationBridge:
         mule_engine: MuleDetectionEngine | None = None,
         card_testing_engine: CardTestingDefenseEngine | None = None,
         promo_abuse_engine: PromoAbuseDefenseEngine | None = None,
+        bnpl_engine: BnplFraudDefenseEngine | None = None,
         policy: BridgePolicy | None = None,
         store: AutomationBridgeStore | None = None,
     ) -> None:
@@ -392,6 +412,7 @@ class CrossEngineAutomationBridge:
         self.mule_engine = mule_engine
         self.card_testing_engine = card_testing_engine
         self.promo_abuse_engine = promo_abuse_engine
+        self.bnpl_engine = bnpl_engine
         self.policy = policy or BridgePolicy()
         self.store = store or AutomationBridgeStore()
         self._lock = threading.RLock()
@@ -419,6 +440,8 @@ class CrossEngineAutomationBridge:
                 EventType.BIN_THROTTLE_APPLIED,
                 EventType.PROMO_ABUSE_DETECTED,
                 EventType.LOYALTY_WALLET_FROZEN,
+                EventType.BNPL_ABUSE_DETECTED,
+                EventType.BNPL_PLAN_HELD,
             )
             for ev_type in watched:
                 tok = self.event_bus.subscribe(self._on_event, event_type=ev_type)
@@ -722,6 +745,11 @@ class CrossEngineAutomationBridge:
                 EventType.LOYALTY_WALLET_FROZEN,
             }:
                 return self._handle_promo_abuse_event(event, reference_time=now)
+            if event.event_type in {
+                EventType.BNPL_ABUSE_DETECTED,
+                EventType.BNPL_PLAN_HELD,
+            }:
+                return self._handle_bnpl_event(event, reference_time=now)
             return None
 
     def _handle_app_scam_event(
@@ -1330,6 +1358,212 @@ class CrossEngineAutomationBridge:
                         "promo_code": promo_code,
                         "promo_value": float(promo_value),
                         "wallet_freeze_id": wallet_freeze_id,
+                        "patterns_detected": [p.value for p in patterns],
+                    },
+                )
+                self.store.save_dispatch(record)
+                self._emit_bridge_event(record)
+                return record
+            finally:
+                self._reentrancy_depth -= 1
+
+    def _handle_bnpl_event(
+        self,
+        event: FraudDomainEvent,
+        *,
+        reference_time: datetime,
+    ) -> BridgeDispatchRecord | None:
+        borrower_id = str(event.payload.get("borrower_id", "")).strip()
+        if not borrower_id:
+            return None
+        merchant_id = str(event.payload.get("merchant_id", "") or "unknown")
+        raw_principal = event.payload.get("principal_amount", 0.0)
+        principal_amount = float(raw_principal) if isinstance(raw_principal, (int, float)) else 0.0
+        raw_score = event.payload.get("risk_score")
+        risk_score = float(raw_score) if isinstance(raw_score, (int, float)) else 0.87
+        return self.correlate_bnpl_incident(
+            borrower_id=borrower_id,
+            merchant_id=merchant_id,
+            principal_amount=principal_amount,
+            risk_score=risk_score,
+            tenant_id=event.tenant_id,
+            source_event_id=event.event_id,
+            source_event_type=event.event_type.value,
+            reference_time=reference_time,
+        )
+
+    def correlate_bnpl_incident(
+        self,
+        *,
+        borrower_id: str,
+        merchant_id: str = "unknown",
+        principal_amount: float = 0.0,
+        risk_score: float = 0.87,
+        tenant_id: str = "default",
+        source_event_id: str | None = None,
+        source_event_type: str = "manual",
+        reference_time: datetime | None = None,
+    ) -> BridgeDispatchRecord:
+        """Correlate BNPL stacking/FPD with Orchestrator, installment hold, and SOAR."""
+        now = reference_time or datetime.now(UTC)
+        action = BridgeRuleAction.CORRELATE_BNPL_FPD_RING
+        with self._lock:
+            if not self.policy.enabled:
+                skipped = BridgeDispatchRecord(
+                    entity_id=borrower_id,
+                    tenant_id=tenant_id,
+                    action=action,
+                    status=BridgeDispatchStatus.SKIPPED_DISABLED,
+                    source_event_id=source_event_id,
+                    source_event_type=source_event_type,
+                    detail="Automation bridge is currently paused/disabled",
+                    dispatched_at=now.isoformat(),
+                )
+                self.store.save_dispatch(skipped)
+                self._emit_bridge_event(skipped)
+                return skipped
+
+            if self.store.is_in_cooldown(
+                tenant_id=tenant_id,
+                entity_id=borrower_id,
+                action=action,
+                cooldown_seconds=self.policy.cooldown_seconds,
+                reference_time=now,
+            ):
+                cooled = BridgeDispatchRecord(
+                    entity_id=borrower_id,
+                    tenant_id=tenant_id,
+                    action=action,
+                    status=BridgeDispatchStatus.SKIPPED_COOLDOWN,
+                    source_event_id=source_event_id,
+                    source_event_type=source_event_type,
+                    detail=(
+                        f"Borrower '{borrower_id}' is within "
+                        f"{self.policy.cooldown_seconds}s cooldown"
+                    ),
+                    dispatched_at=now.isoformat(),
+                )
+                self.store.save_dispatch(cooled)
+                self._emit_bridge_event(cooled)
+                return cooled
+
+            self._reentrancy_depth += 1
+            try:
+                orch_sig_id: str | None = None
+                plan_hold_id: str | None = None
+                patterns: list[CrossSignalPattern] = []
+                soar_exec_id: str | None = None
+                effective_score = max(0.0, min(1.0, float(risk_score)))
+
+                if self.policy.auto_forward_bnpl_signals and self.orchestrator is not None:
+                    bnpl_sig = DomainRiskSignal(
+                        entity_id=borrower_id,
+                        domain=RiskDomain.BNPL_FRAUD,
+                        score=effective_score,
+                        tenant_id=tenant_id,
+                        reason_codes=[f"bnpl_fraud:{merchant_id}"],
+                        metadata={
+                            "merchant_id": merchant_id,
+                            "principal_amount": float(principal_amount),
+                        },
+                    )
+                    self.orchestrator.ingest_signal(bnpl_sig)
+                    orch_sig_id = bnpl_sig.signal_id
+                    syn_sig = DomainRiskSignal(
+                        entity_id=borrower_id,
+                        domain=RiskDomain.SYNTHETIC_IDENTITY,
+                        score=round(effective_score * 0.85, 4),
+                        tenant_id=tenant_id,
+                        reason_codes=["bnpl_synthetic_fpd_ring_correlation"],
+                        metadata={"merchant_id": merchant_id},
+                    )
+                    self.orchestrator.ingest_signal(syn_sig)
+
+                if self.policy.auto_hold_bnpl_plans and self.bnpl_engine is not None:
+                    existing_holds = self.bnpl_engine.store.list_holds(
+                        tenant_id=tenant_id,
+                        borrower_id=borrower_id,
+                        status=InstallmentHoldStatus.ACTIVE,
+                        limit=1,
+                    )
+                    if existing_holds:
+                        plan_hold_id = existing_holds[0].hold_id
+                    else:
+                        hold = InstallmentPlanHold(
+                            borrower_id=borrower_id,
+                            merchant_id=merchant_id,
+                            event_id=source_event_id or f"ab_{uuid4().hex[:12]}",
+                            principal_amount=max(0.0, float(principal_amount)),
+                            reason=(
+                                f"Bridge installment hold for BNPL stacking/FPD "
+                                f"(merchant={merchant_id}, score={effective_score:.2f})"
+                            ),
+                            tenant_id=tenant_id,
+                        )
+                        self.bnpl_engine.store.record_hold(hold)
+                        plan_hold_id = hold.hold_id
+
+                risk_level = (
+                    UnifiedRiskLevel.CRITICAL if effective_score >= 0.85 else UnifiedRiskLevel.HIGH
+                )
+                if self.orchestrator is not None and self.policy.auto_forward_bnpl_signals:
+                    unified = self.orchestrator.evaluate_entity(
+                        borrower_id,
+                        tenant_id=tenant_id,
+                        reference_time=now,
+                    )
+                    patterns = list(unified.patterns_detected)
+                    effective_score = max(effective_score, unified.composite_score)
+                    risk_level = unified.risk_level
+
+                min_rank = _RISK_ORDER[UnifiedRiskLevel(self.policy.min_soar_risk_level)]
+                if (
+                    self.policy.auto_trigger_soar
+                    and self.soar_engine is not None
+                    and _RISK_ORDER[risk_level] >= min_rank
+                ):
+                    soar_assessment = UnifiedRiskAssessment(
+                        assessment_id=source_event_id or f"ora_{uuid4().hex[:12]}",
+                        entity_id=borrower_id,
+                        tenant_id=tenant_id,
+                        composite_score=effective_score,
+                        risk_level=risk_level,
+                        action=OrchestratorAction.BLOCK_AND_ESCALATE,
+                        patterns_detected=patterns
+                        or [CrossSignalPattern.BNPL_STACKING_TO_SYNTHETIC_FPD_RING],
+                    )
+                    soar_rec = self.soar_engine.execute_for_assessment(
+                        soar_assessment,
+                        reference_time=now,
+                    )
+                    soar_exec_id = soar_rec.execution_id
+
+                self.store.record_cooldown(
+                    tenant_id=tenant_id,
+                    entity_id=borrower_id,
+                    action=action,
+                    reference_time=now,
+                )
+                record = BridgeDispatchRecord(
+                    entity_id=borrower_id,
+                    tenant_id=tenant_id,
+                    action=action,
+                    status=BridgeDispatchStatus.EXECUTED,
+                    source_event_id=source_event_id,
+                    source_event_type=source_event_type,
+                    soar_execution_id=soar_exec_id,
+                    orchestrator_signal_id=orch_sig_id,
+                    detail=(
+                        f"BNPL stacking/FPD (merchant={merchant_id}) correlated to borrower "
+                        f"'{borrower_id}': SOAR={soar_exec_id or 'none'}, "
+                        f"hold={plan_hold_id or 'none'}"
+                    ),
+                    dispatched_at=now.isoformat(),
+                    metadata={
+                        "borrower_id": borrower_id,
+                        "merchant_id": merchant_id,
+                        "principal_amount": float(principal_amount),
+                        "plan_hold_id": plan_hold_id,
                         "patterns_detected": [p.value for p in patterns],
                     },
                 )

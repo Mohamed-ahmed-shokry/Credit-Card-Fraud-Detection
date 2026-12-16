@@ -20,6 +20,12 @@ from fraud_detection.automation_bridge import (
     BridgeRuleAction,
     CrossEngineAutomationBridge,
 )
+from fraud_detection.bnpl_fraud import (
+    BnplApplicationEvent,
+    BnplFraudDefenseEngine,
+    BnplPlanType,
+    InstallmentPlanHold,
+)
 from fraud_detection.card_testing import (
     AuthOutcome,
     AuthProbeEvent,
@@ -301,7 +307,7 @@ def test_cross_engine_bridge_live_event_bus_cascade_and_wallet_feedback() -> Non
     assert noop_rec.soar_execution_id is None
     assert noop_rec.suspended_token_ids == []
 
-    assert bridge.detach() == 10
+    assert bridge.detach() == 12
     assert bridge.is_attached is False
     assert bridge.detach() == 0
 
@@ -697,3 +703,130 @@ def test_promo_abuse_to_first_party_bridge_correlation_and_event_bus() -> None:
     assert bare_pa.status is BridgeDispatchStatus.EXECUTED
     assert bare_pa.soar_execution_id is None
     assert bare_pa.metadata["wallet_freeze_id"] is None
+
+
+def test_bnpl_to_synthetic_fpd_bridge_correlation_and_event_bus() -> None:
+    """Validate Phase 64 BNPL <-> Orchestrator <-> SOAR bridge correlation."""
+    bus = EventBus()
+    case_mgr = CaseManager()
+    orch = UnifiedRiskOrchestrator(case_manager=case_mgr, event_bus=bus)
+    soar = SoarEngine(case_manager=case_mgr, event_bus=bus)
+    bnpl_engine = BnplFraudDefenseEngine(case_manager=case_mgr, event_bus=bus)
+
+    bridge = CrossEngineAutomationBridge(
+        event_bus=bus,
+        orchestrator=orch,
+        soar_engine=soar,
+        bnpl_engine=bnpl_engine,
+        policy=BridgePolicy(cooldown_seconds=300),
+    )
+    assert bridge.attach() is True
+
+    # 1. Prior FPD + high-ticket resalable electronics on new account triggers BNPL_PLAN_HELD
+    #    & BNPL_ABUSE_DETECTED -> auto-correlates via EventBus
+    bnpl_engine.store.mark_first_payment_default("borrower_bnpl_bridge_1")
+    assessment = bnpl_engine.evaluate_application(
+        BnplApplicationEvent(
+            borrower_id="borrower_bnpl_bridge_1",
+            merchant_id="merch_elec_1",
+            plan_type=BnplPlanType.PAY_IN_4,
+            principal_amount=1800.0,
+            credit_limit=2000.0,
+            merchant_category="electronics",
+            account_age_hours=2.0,
+            device_id="dev_bnpl_bridge_1",
+            tenant_id="t_bnpl",
+        )
+    )
+    assert assessment.hold_id is not None
+
+    executed = bridge.store.list_dispatches(
+        action=BridgeRuleAction.CORRELATE_BNPL_FPD_RING,
+        status=BridgeDispatchStatus.EXECUTED,
+    )
+    assert len(executed) == 1
+    rec = executed[0]
+    assert rec.entity_id == "borrower_bnpl_bridge_1"
+    assert rec.soar_execution_id is not None
+    assert rec.metadata["plan_hold_id"] == assessment.hold_id
+    assert (
+        CrossSignalPattern.BNPL_STACKING_TO_SYNTHETIC_FPD_RING.value
+        in rec.metadata["patterns_detected"]
+    )
+    assert bridge.store.summary()["bnpl_correlations_count"] == 1
+
+    # 2. Second correlation within cooldown -> SKIPPED_COOLDOWN
+    cooled = bridge.correlate_bnpl_incident(
+        borrower_id="borrower_bnpl_bridge_1",
+        merchant_id="merch_elec_1",
+        principal_amount=1800.0,
+        tenant_id="t_bnpl",
+    )
+    assert cooled.status is BridgeDispatchStatus.SKIPPED_COOLDOWN
+
+    # 3. Direct correlation on new borrower creates a protective installment hold
+    bridge.update_policy(BridgePolicy(cooldown_seconds=0))
+    created_rec = bridge.correlate_bnpl_incident(
+        borrower_id="borrower_bnpl_new_2",
+        merchant_id="merch_lux_2",
+        principal_amount=1200.0,
+        risk_score=0.91,
+        tenant_id="t_bnpl",
+    )
+    assert created_rec.status is BridgeDispatchStatus.EXECUTED
+    assert created_rec.metadata["plan_hold_id"] is not None
+    # Reuses existing active hold on repeat correlation
+    reused = bridge.correlate_bnpl_incident(
+        borrower_id="borrower_bnpl_new_2",
+        merchant_id="merch_lux_2",
+        principal_amount=1200.0,
+        tenant_id="t_bnpl",
+    )
+    assert reused.metadata["plan_hold_id"] == created_rec.metadata["plan_hold_id"]
+
+    # 4. BNPL_PLAN_HELD event resolves borrower_id; missing borrower_id ignored
+    hold_evt = FraudDomainEvent(
+        event_type=EventType.BNPL_PLAN_HELD,
+        tenant_id="t_bnpl",
+        payload=InstallmentPlanHold(
+            borrower_id="borrower_hold_evt",
+            merchant_id="merch_hold_evt",
+            event_id="bnpl_evt_1",
+            principal_amount=950.0,
+            reason="manual",
+            tenant_id="t_bnpl",
+        ).to_dict(),
+    )
+    evt_rec = bridge.handle_event(hold_evt)
+    assert evt_rec is not None
+    assert evt_rec.entity_id == "borrower_hold_evt"
+
+    assert (
+        bridge.handle_event(
+            FraudDomainEvent(
+                event_type=EventType.BNPL_ABUSE_DETECTED,
+                payload={"merchant_id": "missing_borrower"},
+            )
+        )
+        is None
+    )
+
+    # 5. Paused bridge -> SKIPPED_DISABLED & policy round-trip
+    bridge.pause()
+    paused = bridge.correlate_bnpl_incident(borrower_id="borrower_paused")
+    assert paused.status is BridgeDispatchStatus.SKIPPED_DISABLED
+    bridge.resume()
+
+    pol = BridgePolicy.from_dict(
+        {
+            "auto_forward_bnpl_signals": False,
+            "auto_hold_bnpl_plans": False,
+            "cooldown_seconds": 0,
+        }
+    )
+    assert pol.to_dict()["auto_hold_bnpl_plans"] is False
+    bare = CrossEngineAutomationBridge(policy=pol)
+    bare_bnpl = bare.correlate_bnpl_incident(borrower_id="borrower_bare", risk_score=0.75)
+    assert bare_bnpl.status is BridgeDispatchStatus.EXECUTED
+    assert bare_bnpl.soar_execution_id is None
+    assert bare_bnpl.metadata["plan_hold_id"] is None

@@ -3588,6 +3588,67 @@ Deliver an in-process, zero-dependency **Buy Now Pay Later (BNPL) & Installment 
 - `9835bfb`..`313de0b`: Implemented `src/fraud_detection/bnpl_fraud.py` (`BnplPlanType`, `BnplSignalType`, `BnplRiskLevel`, `BnplDefenseAction`, `InstallmentHoldStatus`, `BnplApplicationEvent`, `BnplRiskSignal`, `InstallmentPlanHold`, `BnplAssessment`, `LoanStackingAnalyzer`, `FirstPaymentDefaultAnalyzer`, `ResalableGoodsAnalyzer`, `BnplFraudStore`, `BnplFraudDefenseEngine`), registered `BNPL_APPLICATION_EVALUATED` / `BNPL_ABUSE_DETECTED` / `BNPL_PLAN_HELD` / `BNPL_HOLD_RESOLVED` events in `events.py`, added `/v1/bnpl/*` REST endpoints and Prometheus counters in `api.py`, added `bnpl-evaluate`, `bnpl-hold-resolve`, and `bnpl-summary` CLI commands in `cli.py`, added unit/API/CLI tests (`tests/test_bnpl_fraud.py`, `tests/test_api.py`, `tests/test_cli.py`), documented architecture and usage in `ARCHITECTURE.md` and `README.md`, and verified full local CI (`1310 passed`, `97.32%` total branch coverage, `build` + `twine check` passed) and 100% green remote GitHub Actions CI (run `47459989131`).
 
 
+## Phase 64 — BNPL Installment Stacking & FPD ↔ Synthetic Identity & SOAR Cross-Engine Automation Bridge Integration (Done)
+
+Status: Done.
+
+### Objective
+
+Connect `BnplFraudDefenseEngine` (Phase 63) with `UnifiedRiskOrchestrator` (Phase 53), `SoarEngine` (Phase 54), and `CrossEngineAutomationBridge` (Phase 56) over `EventBus` so confirmed BNPL installment stacking and synthetic-borrower first-payment default (FPD) rings automatically correlate into compound `BNPL_STACKING_TO_SYNTHETIC_FPD_RING` risk assessments, protective installment plan holds, and reversible SOAR containment playbooks under per-account cooldowns and zero-recursion guards—while also stabilizing the flaky circuit breaker timing test observed on `main` CI.
+
+### Scope
+
+1. **CI Reliability Stabilization (`tests/test_api.py`)**:
+   - Stabilize `test_circuit_breaker_api_routing_and_health` by widening the `recovery_timeout` window so busy CI runners do not prematurely transition the circuit breaker to `half_open` before asserting `circuit_breaker_open`.
+2. **Unified Risk Orchestrator Extensions (`src/fraud_detection/risk_orchestrator.py`)**:
+   - Add `RiskDomain.BNPL_FRAUD = "bnpl_fraud"` and `CrossSignalPattern.BNPL_STACKING_TO_SYNTHETIC_FPD_RING = "bnpl_stacking_to_synthetic_fpd_ring"`.
+   - Extend `CrossSignalAnalyzer` to detect `BNPL_STACKING_TO_SYNTHETIC_FPD_RING` when BNPL fraud signals correlate with synthetic identity, first-party fraud, or ATO signals.
+3. **Cross-Engine Automation Bridge Extensions (`src/fraud_detection/automation_bridge.py`)**:
+   - Add `BridgeRuleAction.CORRELATE_BNPL_FPD_RING = "correlate_bnpl_fpd_ring"`.
+   - Extend `BridgePolicy` with `auto_forward_bnpl_signals` and `auto_hold_bnpl_plans` flags.
+   - Extend `AutomationBridgeStore` summary with `bnpl_correlations_count`.
+   - Wire `bnpl_engine` into `CrossEngineAutomationBridge`, subscribe to `BNPL_ABUSE_DETECTED` and `BNPL_PLAN_HELD` events, and implement `correlate_bnpl_incident(...)` with per-account cooldowns, zero-recursion guard, protective installment plan hold, orchestrator ingestion, and SOAR containment execution.
+4. **REST API & Prometheus Metrics (`src/fraud_detection/api.py`)**:
+   - Wire `bnpl_engine` into `CrossEngineAutomationBridge` in `create_app`.
+   - Add `POST /v1/automation/correlate-bnpl`, extend `POST /v1/automation/policy` toggles, and record `fraud_automation_bridge_bnpl_correlations_total`.
+5. **CLI Workflows (`src/fraud_detection/cli.py`)**:
+   - Wire `BnplFraudDefenseEngine` on cold-start automation store load, add `automation-correlate-bnpl` command, and surface `BNPL Corr.` in `automation-summary`.
+6. **Documentation**:
+   - Update `ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, and `docs/PROGRESS.md`.
+
+### Acceptance Criteria
+
+1. **AC-1 (CI Circuit Breaker Test Stabilization)**: `tests/test_api.py::test_circuit_breaker_api_routing_and_health` uses a non-flaky recovery timeout window and passes reliably.
+2. **AC-2 (Orchestrator Domain & Pattern)**: `RiskDomain.BNPL_FRAUD` and `CrossSignalPattern.BNPL_STACKING_TO_SYNTHETIC_FPD_RING` are detected and scored in `tests/test_risk_orchestrator.py`.
+3. **AC-3 (Automation Bridge Correlation & EventBus)**: `CrossEngineAutomationBridge` correlates `BNPL_ABUSE_DETECTED` / `BNPL_PLAN_HELD` events and explicit `correlate_bnpl_incident(...)` calls into protective installment plan holds, Orchestrator assessments, and SOAR containment playbooks with cooldown and recursion safety in `tests/test_automation_bridge.py`.
+4. **AC-4 (REST API & Metrics)**: `POST /v1/automation/correlate-bnpl`, policy toggles, and `fraud_automation_bridge_bnpl_correlations_total` work end to end in `tests/test_api.py`.
+5. **AC-5 (CLI Workflows)**: `automation-correlate-bnpl` and `automation-summary` work end to end in `tests/test_cli.py` and live `fraud-detect.exe` execution.
+6. **AC-6 (All CI-Parity Checks & Remote CI Green)**: All local CI-parity checks (`ruff format --check src tests`, `ruff check src tests`, `mypy src`, `pip_audit --skip-editable`, `pytest --cov=fraud_detection --cov-report=term-missing`, `python -m build`, `twine check dist/*`) and remote CI workflow runs pass 100%.
+
+### Validation & CI Plan
+
+- Focused unit tests: `python -m pytest tests/test_risk_orchestrator.py tests/test_automation_bridge.py -q --no-cov`
+- API & CLI integration tests: `python -m pytest tests/test_api.py tests/test_cli.py -k "bnpl or circuit_breaker" -q --no-cov`
+- Full local CI parity: `ruff format --check src tests`, `ruff check src tests`, `mypy src`, `pip_audit --skip-editable`, `pytest --cov=fraud_detection --cov-report=term-missing`, `python -m build`, `twine check dist/*`
+- Remote CI: GitHub Actions `CI` workflow on `phase/bnpl-bridge-correlation` Draft PR.
+
+### Exclusions
+
+- External credit-bureau tradeline dispute reporting and third-party BNPL lender consortium webhooks (out of scope for in-process zero-dependency bridge).
+
+### Micro-Task Breakdown
+
+- Task 1: Define Phase 64 roadmap, initialize `docs/PROGRESS.md`, and stabilize flaky `test_circuit_breaker_api_routing_and_health`.
+- Task 2: Add `RiskDomain.BNPL_FRAUD` and `CrossSignalPattern.BNPL_STACKING_TO_SYNTHETIC_FPD_RING` in `src/fraud_detection/risk_orchestrator.py` + unit tests in `tests/test_risk_orchestrator.py`.
+- Task 3: Extend `BridgeRuleAction`, `BridgePolicy`, `AutomationBridgeStore`, and `CrossEngineAutomationBridge` in `src/fraud_detection/automation_bridge.py` for BNPL ↔ Orchestrator ↔ SOAR correlation + unit tests in `tests/test_automation_bridge.py`.
+- Task 4: Wire `bnpl_engine` into `CrossEngineAutomationBridge`, add `POST /v1/automation/correlate-bnpl`, policy flags, and Prometheus counter in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
+- Task 5: Add `automation-correlate-bnpl` CLI command and `automation-summary` correlation output in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
+- Task 6: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`) and verify Completion Gate with 100% Green CI.
+
+### Micro-Commits
+- `9e84714`..`c80c529`: Stabilized flaky `test_circuit_breaker_api_routing_and_health` in `tests/test_api.py`, added `RiskDomain.BNPL_FRAUD` and `CrossSignalPattern.BNPL_STACKING_TO_SYNTHETIC_FPD_RING` in `risk_orchestrator.py`, extended `CrossEngineAutomationBridge` (`BridgeRuleAction.CORRELATE_BNPL_FPD_RING`, `BridgePolicy` BNPL toggles, `bnpl_correlations_count`, `bnpl_engine` wiring, `BNPL_ABUSE_DETECTED`/`BNPL_PLAN_HELD` EventBus subscriptions, `_handle_bnpl_event`, `correlate_bnpl_incident`), wired `bnpl_engine` into `CrossEngineAutomationBridge` in `api.py` with `POST /v1/automation/correlate-bnpl` and `fraud_automation_bridge_bnpl_correlations_total`, added `automation-correlate-bnpl` CLI command and `BNPL Corr.` summary counter in `cli.py`, added unit/API/CLI tests, documented architecture and usage in `ARCHITECTURE.md` and `README.md`, and verified full local CI (`1314 passed`, `97.33%` total branch coverage, `build` + `twine check` passed) and 100% green remote GitHub Actions CI (run `49537751730`).
+
+
 ## Contributing to the roadmap
 
 Open an issue or a pull request that references the relevant phase item.

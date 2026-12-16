@@ -1973,7 +1973,7 @@ def test_circuit_breaker_api_routing_and_health(
     mock_model.feature_names = model.feature_names
     mock_model.predict_probabilities.side_effect = RuntimeError("simulated model crash")
 
-    cb = CircuitBreaker(failure_threshold=2, recovery_timeout=0.08)
+    cb = CircuitBreaker(failure_threshold=2, recovery_timeout=0.5)
     app = create_app(
         model=mock_model,
         circuit_breaker=cb,
@@ -2010,7 +2010,7 @@ def test_circuit_breaker_api_routing_and_health(
         assert "fraud_circuit_breaker_state 2.0" in m.text
         assert "fraud_circuit_breaker_tripped_total 1.0" in m.text
 
-        time.sleep(0.1)
+        time.sleep(0.55)
         mock_model.predict_probabilities.side_effect = None
         mock_model.predict_probabilities.return_value = np.array([0.05])
 
@@ -8260,3 +8260,85 @@ def test_bnpl_api_error_branches(api_context: tuple[Path, Any, Path]) -> None:
         uninit = client.get("/v1/bnpl/metrics")
         assert uninit.status_code == 200
         assert uninit.json()["status"] == "uninitialized"
+
+
+def test_automation_bridge_bnpl_correlation_api(
+    api_context: tuple[Path, Any, Path],
+) -> None:
+    """Validate /v1/automation/correlate-bnpl, live cascade, policy toggles, and metric."""
+    _, model, _ = api_context
+    app = create_app(model=model)
+
+    with TestClient(app) as client:
+        # 1. Manual correlation via POST /v1/automation/correlate-bnpl
+        corr = client.post(
+            "/v1/automation/correlate-bnpl",
+            json={
+                "borrower_id": "borrower-bnpl-bridge-1",
+                "merchant_id": "merch-elec-1",
+                "principal_amount": 1500.0,
+                "risk_score": 0.92,
+                "tenant_id": "tenant-bnpl-bridge",
+            },
+        )
+        assert corr.status_code == 200
+        body = corr.json()
+        assert body["action"] == "correlate_bnpl_fpd_ring"
+        assert body["status"] == "executed"
+        assert body["soar_execution_id"] is not None
+        assert body["metadata"]["plan_hold_id"] is not None
+        assert "bnpl_stacking_to_synthetic_fpd_ring" in body["metadata"]["patterns_detected"]
+
+        # 2. Live BNPL application with prior FPD auto-correlates via EventBus
+        app.state.bnpl_engine.store.mark_first_payment_default("borrower-bnpl-bridge-2")
+        ev = client.post(
+            "/v1/bnpl/evaluate",
+            json={
+                "borrower_id": "borrower-bnpl-bridge-2",
+                "merchant_id": "merch-elec-2",
+                "plan_type": "pay_in_4",
+                "principal_amount": 1800.0,
+                "credit_limit": 2000.0,
+                "merchant_category": "electronics",
+                "account_age_hours": 2.0,
+                "tenant_id": "tenant-bnpl-bridge",
+            },
+        )
+        assert ev.status_code == 200
+        assert ev.json()["hold_id"] is not None
+
+        disps = client.get(
+            "/v1/automation/dispatches?entity_id=borrower-bnpl-bridge-2"
+            "&action=correlate_bnpl_fpd_ring"
+        )
+        assert disps.status_code == 200
+        assert len(disps.json()) >= 1
+
+        # 3. Status reports bnpl_correlations_count and policy toggles round-trip
+        st = client.get("/v1/automation/status")
+        assert st.status_code == 200
+        assert st.json()["bnpl_correlations_count"] >= 2
+
+        pol = client.post(
+            "/v1/automation/policy",
+            json={
+                "auto_forward_bnpl_signals": False,
+                "auto_hold_bnpl_plans": False,
+            },
+        )
+        assert pol.status_code == 200
+        assert pol.json()["policy"]["auto_forward_bnpl_signals"] is False
+        assert pol.json()["policy"]["auto_hold_bnpl_plans"] is False
+
+        # 4. Prometheus metric recorded
+        metrics = client.get("/metrics")
+        assert metrics.status_code == 200
+        assert "fraud_automation_bridge_bnpl_correlations_total" in metrics.text
+
+        # 5. Uninitialized bridge returns 500
+        app.state.automation_bridge = None
+        err = client.post(
+            "/v1/automation/correlate-bnpl",
+            json={"borrower_id": "b-missing"},
+        )
+        assert err.status_code == 500
