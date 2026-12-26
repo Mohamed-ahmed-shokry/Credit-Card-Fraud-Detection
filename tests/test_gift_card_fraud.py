@@ -113,3 +113,153 @@ def test_gift_card_signal_freeze_assessment_roundtrip() -> None:
     assert assessment.risk_level is GiftCardRiskLevel.CRITICAL
     assert assessment.defense_action is GiftCardDefenseAction.BLOCK_AND_ESCALATE
     assert GiftCardAssessment.from_dict(assessment.to_dict()) == assessment
+
+
+def test_bulk_purchase_and_reload_velocity_analyzer() -> None:
+    analyzer = BulkPurchaseLaunderingAnalyzer(
+        window_hours=24.0,
+        bulk_quantity_threshold=5,
+        bulk_amount_threshold=1000.0,
+        reload_count_threshold=4,
+        reload_amount_threshold=750.0,
+    )
+    history = [
+        GiftCardEvent(
+            account_id="acct_b",
+            card_id=f"gc_{i}",
+            merchant_id="m_1",
+            amount=300.0,
+            quantity=2,
+            action_type=GiftCardActionType.PURCHASE,
+            timestamp=_ts(-60 + i * 5),
+        )
+        for i in range(2)
+    ]
+    purchase = GiftCardEvent(
+        account_id="acct_b",
+        card_id="gc_3",
+        merchant_id="m_1",
+        amount=500.0,
+        quantity=2,
+        action_type=GiftCardActionType.PURCHASE,
+        timestamp=_ts(0),
+    )
+    signals = analyzer.analyze(purchase, history)
+    assert [s.signal_type for s in signals] == [GiftCardSignalType.BULK_EGIFT_LAUNDERING]
+
+    reload_history = [
+        GiftCardEvent(
+            account_id="acct_r",
+            card_id="gc_r",
+            merchant_id="m_1",
+            amount=200.0,
+            action_type=GiftCardActionType.RELOAD,
+            timestamp=_ts(-30 + i * 5),
+        )
+        for i in range(3)
+    ]
+    reload_ev = GiftCardEvent(
+        account_id="acct_r",
+        card_id="gc_r",
+        merchant_id="m_1",
+        amount=200.0,
+        action_type=GiftCardActionType.RELOAD,
+        timestamp=_ts(0),
+    )
+    reload_signals = analyzer.analyze(reload_ev, reload_history)
+    assert [s.signal_type for s in reload_signals] == [GiftCardSignalType.RELOAD_VELOCITY_STACKING]
+
+
+def test_balance_enumeration_and_prior_fraud_analyzer() -> None:
+    analyzer = BalanceEnumerationAnalyzer(
+        window_minutes=30.0,
+        balance_check_threshold=5,
+        failed_pin_threshold=3,
+    )
+    history = [
+        GiftCardEvent(
+            account_id="acct_e",
+            card_id=f"gc_e_{i}",
+            merchant_id="m_1",
+            amount=0.0,
+            action_type=GiftCardActionType.BALANCE_CHECK,
+            ip_address="198.51.100.10",
+            pin_check_failed=i < 2,
+            timestamp=_ts(-10 + i),
+        )
+        for i in range(4)
+    ]
+    probe = GiftCardEvent(
+        account_id="acct_e",
+        card_id="gc_e_4",
+        merchant_id="m_1",
+        amount=0.0,
+        action_type=GiftCardActionType.BALANCE_CHECK,
+        ip_address="198.51.100.10",
+        pin_check_failed=True,
+        timestamp=_ts(0),
+    )
+    signals = analyzer.analyze(probe, history, fraud_identifiers={"gc_e_4"})
+    types = {s.signal_type for s in signals}
+    assert GiftCardSignalType.PRIOR_GIFT_CARD_FRAUD in types
+    assert GiftCardSignalType.BALANCE_CHECK_ENUMERATION in types
+
+
+def test_rapid_cashout_and_mismatched_recipient_analyzer() -> None:
+    analyzer = RapidCashOutAnalyzer(
+        rapid_redeem_minutes=45.0,
+        high_value_amount=250.0,
+        new_account_hours=72.0,
+    )
+    mismatch_diff = GiftCardEvent(
+        account_id="acct_m",
+        card_id="gc_m",
+        merchant_id="m_1",
+        amount=300.0,
+        action_type=GiftCardActionType.PURCHASE,
+        purchaser_email="alice@good.org",
+        recipient_email="bob@burner.net",
+        account_age_hours=12.0,
+        timestamp=_ts(0),
+    )
+    mismatch_signals = analyzer.analyze(mismatch_diff, [])
+    assert [s.signal_type for s in mismatch_signals] == [
+        GiftCardSignalType.MISMATCHED_RECIPIENT_DRAIN
+    ]
+    assert mismatch_signals[0].severity == pytest.approx(0.72)
+
+    mismatch_same = GiftCardEvent(
+        account_id="acct_m",
+        card_id="gc_m2",
+        merchant_id="m_1",
+        amount=300.0,
+        action_type=GiftCardActionType.TRANSFER,
+        purchaser_email="alice@same.org",
+        recipient_email="bob@same.org",
+        account_age_hours=12.0,
+        timestamp=_ts(0),
+    )
+    same_signals = analyzer.analyze(mismatch_same, [])
+    assert same_signals[0].severity == pytest.approx(0.56)
+
+    funding = GiftCardEvent(
+        account_id="acct_c",
+        card_id="gc_c",
+        merchant_id="m_1",
+        amount=400.0,
+        action_type=GiftCardActionType.PURCHASE,
+        timestamp=_ts(-5),
+    )
+    redeem = GiftCardEvent(
+        account_id="acct_c",
+        card_id="gc_c",
+        merchant_id="m_2",
+        amount=350.0,
+        action_type=GiftCardActionType.REDEEM,
+        timestamp=_ts(0),
+    )
+    redeem_signals = analyzer.analyze(redeem, [funding])
+    assert [s.signal_type for s in redeem_signals] == [
+        GiftCardSignalType.RAPID_CASH_OUT_REDEMPTION
+    ]
+    assert redeem_signals[0].severity == pytest.approx(0.76)
