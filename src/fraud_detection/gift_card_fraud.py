@@ -18,6 +18,9 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from fraud_detection.cases import CaseManager, CasePriority
+from fraud_detection.events import EventBus, EventType, FraudDomainEvent
+
 
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
@@ -801,3 +804,199 @@ class GiftCardFraudStore:
         if not source.exists():
             return cls()
         return cls.from_dict(json.loads(source.read_text(encoding="utf-8")))
+
+
+class GiftCardFraudDefenseEngine:
+    """Orchestrates gift-card fraud detection, freezes, CaseManager escalation, and EventBus."""
+
+    def __init__(
+        self,
+        *,
+        store: GiftCardFraudStore | None = None,
+        case_manager: CaseManager | None = None,
+        event_bus: EventBus | None = None,
+        bulk_analyzer: BulkPurchaseLaunderingAnalyzer | None = None,
+        enum_analyzer: BalanceEnumerationAnalyzer | None = None,
+        cashout_analyzer: RapidCashOutAnalyzer | None = None,
+    ) -> None:
+        self.store = store or GiftCardFraudStore()
+        self.case_manager = case_manager
+        self.event_bus = event_bus
+        self.bulk_analyzer = bulk_analyzer or BulkPurchaseLaunderingAnalyzer()
+        self.enum_analyzer = enum_analyzer or BalanceEnumerationAnalyzer()
+        self.cashout_analyzer = cashout_analyzer or RapidCashOutAnalyzer()
+
+    @staticmethod
+    def _combine_scores(signals: list[GiftCardRiskSignal]) -> float:
+        if not signals:
+            return 0.05
+        complement = 1.0
+        for sig in signals:
+            complement *= 1.0 - _clamp(sig.severity)
+        return round(_clamp(1.0 - complement), 4)
+
+    @staticmethod
+    def route_risk_and_action(
+        risk_score: float,
+        signals: list[GiftCardRiskSignal],
+    ) -> tuple[GiftCardRiskLevel, GiftCardDefenseAction]:
+        signal_types = {s.signal_type for s in signals}
+        if risk_score >= 0.85 or GiftCardSignalType.PRIOR_GIFT_CARD_FRAUD in signal_types:
+            return GiftCardRiskLevel.CRITICAL, GiftCardDefenseAction.BLOCK_AND_ESCALATE
+        if risk_score >= 0.65:
+            return GiftCardRiskLevel.HIGH, GiftCardDefenseAction.FREEZE_CARD
+        if risk_score >= 0.45:
+            return GiftCardRiskLevel.MEDIUM, GiftCardDefenseAction.DELAY_DELIVERY
+        if risk_score >= 0.25:
+            return GiftCardRiskLevel.MEDIUM, GiftCardDefenseAction.REQUIRE_STEP_UP
+        return GiftCardRiskLevel.LOW, GiftCardDefenseAction.ALLOW
+
+    def _publish(
+        self,
+        event_type: EventType,
+        *,
+        tenant_id: str,
+        payload: dict[str, Any],
+    ) -> None:
+        if self.event_bus is not None:
+            self.event_bus.publish(
+                FraudDomainEvent(
+                    event_type=event_type,
+                    tenant_id=tenant_id,
+                    payload=payload,
+                )
+            )
+
+    def evaluate_event(
+        self,
+        event: GiftCardEvent,
+        *,
+        reference_time: datetime | None = None,
+    ) -> GiftCardAssessment:
+        now = reference_time or _parse_iso(event.timestamp)
+        history = self.store.recent_events(tenant_id=event.tenant_id)
+
+        signals: list[GiftCardRiskSignal] = []
+        signals.extend(self.bulk_analyzer.analyze(event, history, reference_time=now))
+        signals.extend(
+            self.enum_analyzer.analyze(
+                event,
+                history,
+                fraud_identifiers=self.store.fraud_identifiers(),
+                reference_time=now,
+            )
+        )
+        signals.extend(self.cashout_analyzer.analyze(event, history, reference_time=now))
+
+        risk_score = self._combine_scores(signals)
+        risk_level, defense_action = self.route_risk_and_action(risk_score, signals)
+
+        freeze_id: str | None = None
+        if defense_action in {
+            GiftCardDefenseAction.FREEZE_CARD,
+            GiftCardDefenseAction.BLOCK_AND_ESCALATE,
+        }:
+            freeze = GiftCardFreezeRecord(
+                account_id=event.account_id,
+                card_id=event.card_id,
+                merchant_id=event.merchant_id,
+                event_id=event.event_id,
+                amount=event.amount,
+                reason="; ".join(s.detail for s in signals) or "High gift-card fraud risk",
+                tenant_id=event.tenant_id,
+            )
+            self.store.record_freeze(freeze)
+            freeze_id = freeze.freeze_id
+            self._publish(
+                EventType.GIFT_CARD_FROZEN,
+                tenant_id=event.tenant_id,
+                payload=freeze.to_dict(),
+            )
+
+        case_id: str | None = None
+        if self.case_manager is not None and risk_level in {
+            GiftCardRiskLevel.HIGH,
+            GiftCardRiskLevel.CRITICAL,
+        }:
+            priority = (
+                CasePriority.CRITICAL
+                if risk_level is GiftCardRiskLevel.CRITICAL
+                else CasePriority.HIGH
+            )
+            case = self.case_manager.create_case(
+                transaction_id=f"gc:{event.event_id}",
+                amount=event.amount,
+                fraud_score=risk_score,
+                priority=priority,
+                tenant_id=event.tenant_id,
+                metadata={
+                    "source": "gift_card_fraud_defense_engine",
+                    "account_id": event.account_id,
+                    "card_id": event.card_id,
+                    "merchant_id": event.merchant_id,
+                    "action_type": GiftCardActionType(event.action_type).value,
+                    "card_type": GiftCardType(event.card_type).value,
+                    "freeze_id": freeze_id,
+                    "signals": [GiftCardSignalType(s.signal_type).value for s in signals],
+                },
+            )
+            case_id = case.case_id
+
+        assessment = GiftCardAssessment(
+            event_id=event.event_id,
+            account_id=event.account_id,
+            card_id=event.card_id,
+            merchant_id=event.merchant_id,
+            action_type=event.action_type,
+            card_type=event.card_type,
+            amount=event.amount,
+            risk_score=risk_score,
+            risk_level=risk_level,
+            defense_action=defense_action,
+            signals=signals,
+            freeze_id=freeze_id,
+            case_id=case_id,
+            tenant_id=event.tenant_id,
+            metadata={"quantity": event.quantity},
+        )
+        self.store.record_event(event)
+        self.store.record_assessment(assessment)
+
+        self._publish(
+            EventType.GIFT_CARD_EVALUATED,
+            tenant_id=event.tenant_id,
+            payload=assessment.to_dict(),
+        )
+        if risk_level in {GiftCardRiskLevel.HIGH, GiftCardRiskLevel.CRITICAL}:
+            self._publish(
+                EventType.GIFT_CARD_ABUSE_DETECTED,
+                tenant_id=event.tenant_id,
+                payload=assessment.to_dict(),
+            )
+        return assessment
+
+    def resolve_freeze(
+        self,
+        freeze_id: str,
+        *,
+        outcome: GiftCardFreezeStatus | str,
+        note: str = "",
+    ) -> GiftCardFreezeRecord:
+        target = GiftCardFreezeStatus(str(outcome).lower())
+        if target is GiftCardFreezeStatus.ACTIVE:
+            raise ValueError("Resolution outcome must be 'released' or 'confirmed_fraud_revoked'")
+        freeze = self.store.get_freeze(freeze_id)
+        if freeze is None:
+            raise KeyError(f"Gift-card freeze '{freeze_id}' not found")
+        freeze.status = target
+        freeze.resolved_at = _utc_now_iso()
+        freeze.resolution_note = note.strip()
+        if target is GiftCardFreezeStatus.CONFIRMED_FRAUD_REVOKED:
+            self.store.mark_fraud_identifier(freeze.account_id)
+            self.store.mark_fraud_identifier(freeze.card_id)
+        self._publish(
+            EventType.GIFT_CARD_FREEZE_RESOLVED,
+            tenant_id=freeze.tenant_id,
+            payload=freeze.to_dict(),
+        )
+        return freeze
