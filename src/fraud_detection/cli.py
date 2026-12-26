@@ -78,15 +78,6 @@ from fraud_detection.bnpl_fraud import (
     BnplPlanType,
     BnplRiskLevel,
 )
-from fraud_detection.gift_card_fraud import (
-    GiftCardActionType,
-    GiftCardDefenseAction,
-    GiftCardEvent,
-    GiftCardFraudDefenseEngine,
-    GiftCardFraudStore,
-    GiftCardRiskLevel,
-    GiftCardType,
-)
 from fraud_detection.card_testing import (
     AuthOutcome,
     AuthProbeEvent,
@@ -204,6 +195,15 @@ from fraud_detection.geolocation import (
     GeoLocationEvent,
     GeoLocationTracker,
     IPGeoResolver,
+)
+from fraud_detection.gift_card_fraud import (
+    GiftCardActionType,
+    GiftCardDefenseAction,
+    GiftCardEvent,
+    GiftCardFraudDefenseEngine,
+    GiftCardFraudStore,
+    GiftCardRiskLevel,
+    GiftCardType,
 )
 from fraud_detection.graph import (
     EntityGraph,
@@ -12791,10 +12791,7 @@ def _load_gift_card_state(
     store_file: Path,
 ) -> tuple[GiftCardFraudDefenseEngine, GiftCardFraudStore]:
     """Load persisted GiftCardFraudStore or create an empty store."""
-    if store_file.exists():
-        store = GiftCardFraudStore.load(store_file)
-    else:
-        store = GiftCardFraudStore()
+    store = GiftCardFraudStore.load(store_file) if store_file.exists() else GiftCardFraudStore()
     return GiftCardFraudDefenseEngine(store=store), store
 
 
