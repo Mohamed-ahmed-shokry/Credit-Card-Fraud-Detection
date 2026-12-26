@@ -339,7 +339,9 @@ class GiftCardAssessment:
             amount=float(payload.get("amount", 0.0)),
             risk_score=float(payload.get("risk_score", 0.0)),
             risk_level=GiftCardRiskLevel(str(payload.get("risk_level", "low")).lower()),
-            defense_action=GiftCardDefenseAction(str(payload.get("defense_action", "allow")).lower()),
+            defense_action=GiftCardDefenseAction(
+                str(payload.get("defense_action", "allow")).lower()
+            ),
             signals=[GiftCardRiskSignal.from_dict(s) for s in payload.get("signals", [])],
             freeze_id=str(payload["freeze_id"]) if payload.get("freeze_id") is not None else None,
             case_id=str(payload["case_id"]) if payload.get("case_id") is not None else None,
