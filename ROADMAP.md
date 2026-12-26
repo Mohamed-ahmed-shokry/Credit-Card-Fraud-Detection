@@ -3649,6 +3649,70 @@ Connect `BnplFraudDefenseEngine` (Phase 63) with `UnifiedRiskOrchestrator` (Phas
 - `9e84714`..`c80c529`: Stabilized flaky `test_circuit_breaker_api_routing_and_health` in `tests/test_api.py`, added `RiskDomain.BNPL_FRAUD` and `CrossSignalPattern.BNPL_STACKING_TO_SYNTHETIC_FPD_RING` in `risk_orchestrator.py`, extended `CrossEngineAutomationBridge` (`BridgeRuleAction.CORRELATE_BNPL_FPD_RING`, `BridgePolicy` BNPL toggles, `bnpl_correlations_count`, `bnpl_engine` wiring, `BNPL_ABUSE_DETECTED`/`BNPL_PLAN_HELD` EventBus subscriptions, `_handle_bnpl_event`, `correlate_bnpl_incident`), wired `bnpl_engine` into `CrossEngineAutomationBridge` in `api.py` with `POST /v1/automation/correlate-bnpl` and `fraud_automation_bridge_bnpl_correlations_total`, added `automation-correlate-bnpl` CLI command and `BNPL Corr.` summary counter in `cli.py`, added unit/API/CLI tests, documented architecture and usage in `ARCHITECTURE.md` and `README.md`, and verified full local CI (`1314 passed`, `97.33%` total branch coverage, `build` + `twine check` passed) and 100% green remote GitHub Actions CI (run `49537751730`).
 
 
+## Phase 65 — Gift Card, Stored-Value & Prepaid Cash-Out Fraud Defense Engine (In progress)
+
+Status: In progress.
+
+### Objective
+
+Ship an in-process, zero-dependency Gift Card, Stored-Value & Prepaid Cash-Out Fraud Defense Engine (`src/fraud_detection/gift_card_fraud.py`) that detects bulk e-gift laundering, reload-velocity stacking, balance-check enumeration/brute-forcing, mismatched purchaser/recipient draining, and rapid redeem-after-purchase cash-out—complete with reversible card freezes, `CaseManager` escalation, `EventBus` lifecycle streaming, `/v1/gift-cards/*` REST API + Prometheus metrics, CLI workflows, and full unit/integration test coverage.
+
+### Scope
+
+1. **Domain Models & Taxonomies (`src/fraud_detection/gift_card_fraud.py`)**:
+   - `GiftCardType`, `GiftCardActionType`, `GiftCardSignalType`, `GiftCardRiskLevel`, `GiftCardDefenseAction`, `GiftCardFreezeStatus`.
+   - `GiftCardEvent`, `GiftCardRiskSignal`, `GiftCardFreezeRecord`, `GiftCardAssessment` with strict validation and `to_dict()` / `from_dict()`.
+2. **Stored-Value Fraud Analyzers (`src/fraud_detection/gift_card_fraud.py`)**:
+   - `BulkPurchaseLaunderingAnalyzer`: detects bulk e-gift laundering and reload-velocity stacking across sliding windows.
+   - `BalanceEnumerationAnalyzer`: detects balance-check enumeration / PIN brute-forcing bursts and prior confirmed-fraud markers.
+   - `RapidCashOutAnalyzer`: detects rapid redeem-after-purchase cash-out and cross-email / digital-wallet draining on high-value cards.
+3. **Store, Freezes & Defense Engine (`src/fraud_detection/gift_card_fraud.py`)**:
+   - `GiftCardFraudStore`: thread-safe bounded store with JSON persistence, confirmed-fraud marker tracking, and operational summary metrics.
+   - `GiftCardFraudDefenseEngine`: noisy-OR risk scoring, automated action routing, reversible card freeze creation/resolution, `CaseManager` escalation, and `EventBus` publishing.
+4. **EventBus Integration (`src/fraud_detection/events.py`)**:
+   - Register `GIFT_CARD_EVALUATED`, `GIFT_CARD_ABUSE_DETECTED`, `GIFT_CARD_FROZEN`, and `GIFT_CARD_FREEZE_RESOLVED`.
+5. **REST API & Prometheus Metrics (`src/fraud_detection/api.py`)**:
+   - `POST /v1/gift-cards/evaluate`, `GET /v1/gift-cards/assessments`, `GET /v1/gift-cards/freezes`, `POST /v1/gift-cards/freezes/{freeze_id}/resolve`, `GET /v1/gift-cards/summary`.
+   - Counters: `fraud_gift_card_evaluations_total`, `fraud_gift_card_abuse_detected_total`, `fraud_gift_card_freezes_total`, `fraud_gift_card_freeze_resolutions_total`.
+6. **CLI Workflows (`src/fraud_detection/cli.py`)**:
+   - `gift-card-evaluate`, `gift-card-freeze-resolve`, `gift-card-summary` with table/JSON formatting and store persistence.
+7. **Documentation**:
+   - `ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`.
+
+### Acceptance Criteria
+
+1. **AC-1 (Domain Models & Taxonomies)**: All enums and dataclasses serialize/deserialize cleanly with validation tests in `tests/test_gift_card_fraud.py`.
+2. **AC-2 (Stored-Value Fraud Analyzers)**: `BulkPurchaseLaunderingAnalyzer`, `BalanceEnumerationAnalyzer`, and `RapidCashOutAnalyzer` accurately detect all 6 gift-card fraud signal types.
+3. **AC-3 (Store, Freezes & Defense Engine)**: `GiftCardFraudStore` and `GiftCardFraudDefenseEngine` enforce bounded capacity eviction, JSON persistence, calibrated scoring, automatic card freezes, freeze resolution, and `CaseManager` escalation.
+4. **AC-4 (EventBus Streaming)**: Lifecycle transitions emit `GIFT_CARD_EVALUATED`, `GIFT_CARD_ABUSE_DETECTED`, `GIFT_CARD_FROZEN`, and `GIFT_CARD_FREEZE_RESOLVED` registered in `events.py`.
+5. **AC-5 (REST API & Metrics)**: `/v1/gift-cards/*` endpoints and Prometheus counters work end to end and are verified in `tests/test_api.py`.
+6. **AC-6 (CLI Workflows)**: `gift-card-evaluate`, `gift-card-freeze-resolve`, and `gift-card-summary` work end to end and are verified in `tests/test_cli.py` and real CLI execution.
+7. **AC-7 (All CI-Parity Checks & Remote CI Green)**: All local CI-parity checks (`ruff format --check src tests`, `ruff check src tests`, `mypy src`, `pip_audit --skip-editable`, `pytest --cov=fraud_detection --cov-report=term-missing`, `python -m build`, `twine check dist/*`) and remote CI workflow runs pass 100%.
+
+### Validation & CI Plan
+
+- Focused unit tests: `python -m pytest tests/test_gift_card_fraud.py -q --no-cov`
+- API & CLI integration tests: `python -m pytest tests/test_api.py tests/test_cli.py -k "gift_card" -q --no-cov`
+- Full local CI parity: `ruff format --check src tests`, `ruff check src tests`, `mypy src`, `pip_audit --skip-editable`, `pytest --cov=fraud_detection --cov-report=term-missing`, `python -m build`, `twine check dist/*`
+- Remote CI: GitHub Actions `CI` workflow on `phase/gift-card-fraud-defense` Draft PR.
+
+### Exclusions
+
+- External gift-card processor network webhooks and live prepaid issuer ledger APIs (out of scope for in-process zero-dependency reference engine).
+- Cross-engine `AutomationBridge` correlation wiring (deferred to follow-up Phase 66, mirroring Phases 58, 60, 62, and 64).
+
+### Micro-Task Breakdown
+
+- Task 1: Define Phase 65 roadmap & initialize `docs/PROGRESS.md`.
+- Task 2: Create `src/fraud_detection/gift_card_fraud.py` domain enums and data models + unit tests in `tests/test_gift_card_fraud.py`.
+- Task 3: Register `GIFT_CARD_*` events in `src/fraud_detection/events.py` + tests.
+- Task 4: Implement `BulkPurchaseLaunderingAnalyzer`, `BalanceEnumerationAnalyzer`, and `RapidCashOutAnalyzer` + unit tests.
+- Task 5: Implement `GiftCardFraudStore` and `GiftCardFraudDefenseEngine` + unit tests.
+- Task 6: Wire `GiftCardFraudDefenseEngine` into `create_app`, add `/v1/gift-cards/*` REST endpoints and Prometheus counters in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
+- Task 7: Add `gift-card-evaluate`, `gift-card-freeze-resolve`, and `gift-card-summary` CLI commands in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
+- Task 8: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`) and verify Completion Gate with 100% Green CI.
+
+
 ## Contributing to the roadmap
 
 Open an issue or a pull request that references the relevant phase item.
