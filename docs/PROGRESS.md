@@ -11,7 +11,7 @@
 - [x] Task 3: Register `GIFT_CARD_*` events in `src/fraud_detection/events.py` + tests.
 - [x] Task 4: Implement `BulkPurchaseLaunderingAnalyzer`, `BalanceEnumerationAnalyzer`, and `RapidCashOutAnalyzer` + unit tests.
 - [x] Task 5: Implement `GiftCardFraudStore` and `GiftCardFraudDefenseEngine` + unit tests.
-- [ ] Task 6: Wire `GiftCardFraudDefenseEngine` into `create_app`, add `/v1/gift-cards/*` REST endpoints and Prometheus counters in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
+- [x] Task 6: Wire `GiftCardFraudDefenseEngine` into `create_app`, add `/v1/gift-cards/*` REST endpoints and Prometheus counters in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
 - [ ] Task 7: Add `gift-card-evaluate`, `gift-card-freeze-resolve`, and `gift-card-summary` CLI commands in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
 - [ ] Task 8: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`) and verify Completion Gate with 100% Green CI.
 
@@ -22,7 +22,7 @@
 | AC-2 (Stored-Value Fraud Analyzers) | PASSED | All 3 analyzers and 6 signal types verified in `tests/test_gift_card_fraud.py` |
 | AC-3 (Store, Freezes & Defense Engine) | PASSED | `GiftCardFraudStore` and `GiftCardFraudDefenseEngine` verified at `97.45%` branch coverage |
 | AC-4 (EventBus Streaming) | PASSED | `GIFT_CARD_EVALUATED`, `GIFT_CARD_ABUSE_DETECTED`, `GIFT_CARD_FROZEN`, and `GIFT_CARD_FREEZE_RESOLVED` registered in `events.py` and verified emitted |
-| AC-5 (REST API & Metrics) | PENDING | — |
+| AC-5 (REST API & Metrics) | PASSED | `/v1/gift-cards/*` endpoints, error branches (400/404/500), and Prometheus counters verified in `tests/test_api.py` (`2 passed`) |
 | AC-6 (CLI Workflows) | PENDING | — |
 | AC-7 (All CI-Parity Checks & Remote CI Green) | PENDING | — |
 
