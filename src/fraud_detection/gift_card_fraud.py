@@ -442,3 +442,91 @@ class BulkPurchaseLaunderingAnalyzer:
                 )
 
         return signals
+
+
+class BalanceEnumerationAnalyzer:
+    """Detects balance-check/PIN enumeration bursts and prior confirmed gift-card fraud."""
+
+    def __init__(
+        self,
+        *,
+        window_minutes: float = 30.0,
+        balance_check_threshold: int = 6,
+        failed_pin_threshold: int = 3,
+    ) -> None:
+        self.window_minutes = float(window_minutes)
+        self.balance_check_threshold = int(balance_check_threshold)
+        self.failed_pin_threshold = int(failed_pin_threshold)
+
+    def analyze(
+        self,
+        event: GiftCardEvent,
+        history: list[GiftCardEvent],
+        *,
+        fraud_identifiers: set[str] | None = None,
+        reference_time: datetime | None = None,
+    ) -> list[GiftCardRiskSignal]:
+        now = reference_time or _parse_iso(event.timestamp)
+        cutoff = now - timedelta(minutes=self.window_minutes)
+        known_fraud = fraud_identifiers or set()
+        signals: list[GiftCardRiskSignal] = []
+
+        if (
+            event.prior_fraud_flag
+            or event.account_id in known_fraud
+            or event.card_id in known_fraud
+        ):
+            signals.append(
+                GiftCardRiskSignal(
+                    signal_type=GiftCardSignalType.PRIOR_GIFT_CARD_FRAUD,
+                    severity=0.92,
+                    detail="Account or card matches prior confirmed gift-card fraud marker",
+                    evidence={
+                        "prior_fraud_flag": event.prior_fraud_flag,
+                        "account_matched": event.account_id in known_fraud,
+                        "card_matched": event.card_id in known_fraud,
+                    },
+                )
+            )
+
+        if event.action_type is GiftCardActionType.BALANCE_CHECK or event.pin_check_failed:
+            recent_checks = [
+                item
+                for item in history
+                if item.tenant_id == event.tenant_id
+                and (
+                    item.account_id == event.account_id
+                    or (event.ip_address and item.ip_address == event.ip_address)
+                    or (event.device_id and item.device_id == event.device_id)
+                )
+                and (item.action_type is GiftCardActionType.BALANCE_CHECK or item.pin_check_failed)
+                and _parse_iso(item.timestamp) >= cutoff
+            ]
+            check_count = 1 + len(recent_checks)
+            failed_pins = int(event.pin_check_failed) + sum(
+                1 for item in recent_checks if item.pin_check_failed
+            )
+            if (
+                check_count >= self.balance_check_threshold
+                or failed_pins >= self.failed_pin_threshold
+            ):
+                distinct_cards = len({event.card_id, *(item.card_id for item in recent_checks)})
+                severity = _clamp(0.58 + 0.06 * failed_pins + 0.04 * max(0, distinct_cards - 1))
+                signals.append(
+                    GiftCardRiskSignal(
+                        signal_type=GiftCardSignalType.BALANCE_CHECK_ENUMERATION,
+                        severity=severity,
+                        detail=(
+                            f"Balance/PIN enumeration burst: {check_count} checks, "
+                            f"{failed_pins} failed PINs across {distinct_cards} cards"
+                        ),
+                        evidence={
+                            "check_count": check_count,
+                            "failed_pins": failed_pins,
+                            "distinct_cards": distinct_cards,
+                            "window_minutes": self.window_minutes,
+                        },
+                    )
+                )
+
+        return signals
