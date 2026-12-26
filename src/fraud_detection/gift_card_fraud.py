@@ -9,9 +9,12 @@ high-risk cases to ``CaseManager``, and streams domain lifecycle events to ``Eve
 
 from __future__ import annotations
 
+import json
+import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -624,3 +627,177 @@ class RapidCashOutAnalyzer:
                 )
 
         return signals
+
+
+class GiftCardFraudStore:
+    """Thread-safe bounded store for gift-card events, assessments, freezes, and fraud markers."""
+
+    def __init__(self, *, max_records: int = 5000) -> None:
+        self.max_records = max(1, int(max_records))
+        self._lock = threading.RLock()
+        self._events: list[GiftCardEvent] = []
+        self._assessments: dict[str, GiftCardAssessment] = {}
+        self._assessment_order: list[str] = []
+        self._freezes: dict[str, GiftCardFreezeRecord] = {}
+        self._freeze_order: list[str] = []
+        self._fraud_identifiers: set[str] = set()
+
+    def record_event(self, event: GiftCardEvent) -> None:
+        with self._lock:
+            self._events.append(event)
+            if len(self._events) > self.max_records:
+                self._events = self._events[-self.max_records :]
+
+    def recent_events(self, *, tenant_id: str | None = None) -> list[GiftCardEvent]:
+        with self._lock:
+            if tenant_id is None:
+                return list(self._events)
+            return [item for item in self._events if item.tenant_id == tenant_id]
+
+    def record_assessment(self, assessment: GiftCardAssessment) -> None:
+        with self._lock:
+            aid = assessment.assessment_id
+            if aid not in self._assessments:
+                self._assessment_order.append(aid)
+            self._assessments[aid] = assessment
+            while len(self._assessment_order) > self.max_records:
+                evicted = self._assessment_order.pop(0)
+                self._assessments.pop(evicted, None)
+
+    def list_assessments(
+        self,
+        *,
+        tenant_id: str | None = None,
+        account_id: str | None = None,
+        risk_level: GiftCardRiskLevel | str | None = None,
+        limit: int = 100,
+    ) -> list[GiftCardAssessment]:
+        target_level = GiftCardRiskLevel(str(risk_level).lower()) if risk_level else None
+        with self._lock:
+            items = [self._assessments[aid] for aid in reversed(self._assessment_order)]
+            if tenant_id is not None:
+                items = [item for item in items if item.tenant_id == tenant_id]
+            if account_id is not None:
+                items = [item for item in items if item.account_id == account_id]
+            if target_level is not None:
+                items = [
+                    item for item in items if GiftCardRiskLevel(item.risk_level) is target_level
+                ]
+            return items[: max(0, int(limit))]
+
+    def record_freeze(self, freeze: GiftCardFreezeRecord) -> None:
+        with self._lock:
+            fid = freeze.freeze_id
+            if fid not in self._freezes:
+                self._freeze_order.append(fid)
+            self._freezes[fid] = freeze
+            while len(self._freeze_order) > self.max_records:
+                evicted = self._freeze_order.pop(0)
+                self._freezes.pop(evicted, None)
+
+    def get_freeze(self, freeze_id: str) -> GiftCardFreezeRecord | None:
+        with self._lock:
+            return self._freezes.get(freeze_id)
+
+    def list_freezes(
+        self,
+        *,
+        tenant_id: str | None = None,
+        status: GiftCardFreezeStatus | str | None = None,
+        limit: int = 100,
+    ) -> list[GiftCardFreezeRecord]:
+        target_status = GiftCardFreezeStatus(str(status).lower()) if status else None
+        with self._lock:
+            items = [self._freezes[fid] for fid in reversed(self._freeze_order)]
+            if tenant_id is not None:
+                items = [item for item in items if item.tenant_id == tenant_id]
+            if target_status is not None:
+                items = [
+                    item for item in items if GiftCardFreezeStatus(item.status) is target_status
+                ]
+            return items[: max(0, int(limit))]
+
+    def mark_fraud_identifier(self, identifier: str) -> None:
+        cleaned = identifier.strip()
+        if cleaned:
+            with self._lock:
+                self._fraud_identifiers.add(cleaned)
+
+    def fraud_identifiers(self) -> set[str]:
+        with self._lock:
+            return set(self._fraud_identifiers)
+
+    def summary(self, *, tenant_id: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            assessments = [
+                self._assessments[aid]
+                for aid in self._assessment_order
+                if tenant_id is None or self._assessments[aid].tenant_id == tenant_id
+            ]
+            freezes = [
+                self._freezes[fid]
+                for fid in self._freeze_order
+                if tenant_id is None or self._freezes[fid].tenant_id == tenant_id
+            ]
+            fraud_count = len(self._fraud_identifiers)
+        by_level = {lvl.value: 0 for lvl in GiftCardRiskLevel}
+        by_action = {act.value: 0 for act in GiftCardDefenseAction}
+        protected = 0.0
+        for item in assessments:
+            by_level[GiftCardRiskLevel(item.risk_level).value] += 1
+            act = GiftCardDefenseAction(item.defense_action)
+            by_action[act.value] += 1
+            if act in {
+                GiftCardDefenseAction.FREEZE_CARD,
+                GiftCardDefenseAction.BLOCK_AND_ESCALATE,
+            }:
+                protected += item.amount
+        freezes_by_status = {st.value: 0 for st in GiftCardFreezeStatus}
+        for freeze in freezes:
+            freezes_by_status[GiftCardFreezeStatus(freeze.status).value] += 1
+        return {
+            "total_assessments": len(assessments),
+            "total_freezes": len(freezes),
+            "active_freezes": freezes_by_status[GiftCardFreezeStatus.ACTIVE.value],
+            "fraud_markers_count": fraud_count,
+            "protected_amount": round(protected, 2),
+            "by_risk_level": by_level,
+            "by_action": by_action,
+            "freezes_by_status": freezes_by_status,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "max_records": self.max_records,
+                "events": [e.to_dict() for e in self._events],
+                "assessments": [self._assessments[aid].to_dict() for aid in self._assessment_order],
+                "freezes": [self._freezes[fid].to_dict() for fid in self._freeze_order],
+                "fraud_identifiers": sorted(self._fraud_identifiers),
+            }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> GiftCardFraudStore:
+        store = cls(max_records=int(payload.get("max_records", 5000)))
+        for raw_ev in payload.get("events", []):
+            store.record_event(GiftCardEvent.from_dict(raw_ev))
+        for raw_ass in payload.get("assessments", []):
+            store.record_assessment(GiftCardAssessment.from_dict(raw_ass))
+        for raw_freeze in payload.get("freezes", []):
+            store.record_freeze(GiftCardFreezeRecord.from_dict(raw_freeze))
+        for ident in payload.get("fraud_identifiers", []):
+            store.mark_fraud_identifier(str(ident))
+        return store
+
+    def save(self, path: str | Path) -> Path:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
+        return target
+
+    @classmethod
+    def load(cls, path: str | Path) -> GiftCardFraudStore:
+        source = Path(path)
+        if not source.exists():
+            return cls()
+        return cls.from_dict(json.loads(source.read_text(encoding="utf-8")))
