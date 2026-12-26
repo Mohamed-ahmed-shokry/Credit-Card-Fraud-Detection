@@ -200,6 +200,13 @@ from fraud_detection.geolocation import (
     GeoLocationTracker,
     IPGeoResolver,
 )
+from fraud_detection.gift_card_fraud import (
+    GiftCardActionType,
+    GiftCardAssessment,
+    GiftCardFreezeRecord,
+    GiftCardFreezeStatus,
+    GiftCardType,
+)
 from fraud_detection.graph import (
     EntityGraph,
     EntityType,
@@ -3265,6 +3272,101 @@ def _bnpl_assessment_to_response(assessment: BnplAssessment) -> BnplAssessmentRe
 
 def _bnpl_hold_to_response(hold: InstallmentPlanHold) -> BnplHoldResponse:
     return BnplHoldResponse(**hold.to_dict())
+
+
+class GiftCardEvaluateRequest(BaseModel):
+    """Request payload for evaluating a gift-card or stored-value event."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    account_id: str = Field(..., min_length=1)
+    card_id: str = Field(..., min_length=1)
+    merchant_id: str = Field(..., min_length=1)
+    amount: float = Field(..., ge=0.0)
+    action_type: GiftCardActionType = GiftCardActionType.PURCHASE
+    card_type: GiftCardType = GiftCardType.DIGITAL_EGIFT
+    quantity: int = Field(default=1, ge=1)
+    purchaser_email: str = Field(default="")
+    recipient_email: str = Field(default="")
+    device_id: str = Field(default="")
+    ip_address: str = Field(default="")
+    pin_check_failed: bool = False
+    account_age_hours: float = Field(default=720.0, ge=0.0)
+    prior_fraud_flag: bool = False
+    tenant_id: str = Field(default="default")
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class GiftCardAssessmentResponse(BaseModel):
+    """Response payload for a gift-card fraud assessment."""
+
+    assessment_id: str
+    event_id: str
+    account_id: str
+    card_id: str
+    merchant_id: str
+    action_type: str
+    card_type: str
+    amount: float
+    risk_score: float
+    risk_level: str
+    defense_action: str
+    signals: list[dict[str, Any]]
+    freeze_id: str | None = None
+    case_id: str | None = None
+    tenant_id: str
+    timestamp: str
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class GiftCardAssessmentListResponse(BaseModel):
+    """Paginated list of gift-card fraud assessments."""
+
+    total: int
+    assessments: list[GiftCardAssessmentResponse]
+
+
+class GiftCardFreezeResponse(BaseModel):
+    """Response payload for a reversible gift-card freeze record."""
+
+    freeze_id: str
+    account_id: str
+    card_id: str
+    merchant_id: str
+    event_id: str
+    amount: float
+    reason: str
+    tenant_id: str
+    status: str
+    created_at: str
+    resolved_at: str | None = None
+    resolution_note: str = ""
+
+
+class GiftCardFreezeListResponse(BaseModel):
+    """Paginated list of gift-card freeze records."""
+
+    total: int
+    freezes: list[GiftCardFreezeResponse]
+
+
+class GiftCardFreezeResolveRequest(BaseModel):
+    """Request payload for resolving an active gift-card freeze."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    outcome: GiftCardFreezeStatus
+    note: str = Field(default="")
+
+
+def _gift_card_assessment_to_response(
+    assessment: GiftCardAssessment,
+) -> GiftCardAssessmentResponse:
+    return GiftCardAssessmentResponse(**assessment.to_dict())
+
+
+def _gift_card_freeze_to_response(freeze: GiftCardFreezeRecord) -> GiftCardFreezeResponse:
+    return GiftCardFreezeResponse(**freeze.to_dict())
 
 
 def create_app(
