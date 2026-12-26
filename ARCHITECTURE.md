@@ -1170,6 +1170,28 @@ flowchart LR
 - **API, Metrics & CLI**: FastAPI exposes `POST /v1/automation/correlate-bnpl` and `fraud_automation_bridge_bnpl_correlations_total`; Typer CLI exposes `automation-correlate-bnpl` and surfaces `BNPL Corr.` in `automation-summary`.
 
 
+## Phase 65 — Gift Card, Stored-Value & Prepaid Cash-Out Fraud Defense Engine
+
+Phase 65 delivers an in-process, zero-external-dependency Gift Card, Stored-Value & Prepaid Cash-Out Fraud Defense Engine (`gift_card_fraud.py`) that detects bulk e-gift laundering, reload-velocity stacking, balance-check/PIN enumeration bursts, mismatched purchaser/recipient draining, rapid redeem-after-purchase cash-out, and prior confirmed gift-card fraud markers, placing reversible card freezes and escalating high-risk incidents to `CaseManager`.
+
+```mermaid
+flowchart LR
+    Evt["GiftCardEvent\n(Account, Card, Merchant, Action, Amount, Email, IP)"] --> Bulk["BulkPurchaseLaunderingAnalyzer"]
+    Evt --> Enum["BalanceEnumerationAnalyzer"]
+    Evt --> Cash["RapidCashOutAnalyzer"]
+    Bulk --> Eng["GiftCardFraudDefenseEngine\n(Noisy-OR Scoring + Card Freezes)"]
+    Enum --> Eng
+    Cash --> Eng
+    Eng -->|"FREEZE_CARD /\nBLOCK_AND_ESCALATE"| Frz["GiftCardFreezeRecord\n(ACTIVE -> RELEASED / CONFIRMED_FRAUD_REVOKED)"]
+    Eng --> Cases["CaseManager"]
+    Eng --> Bus["EventBus\n(GIFT_CARD_*)"]
+    Eng --> Store["GiftCardFraudStore\n(/v1/gift-cards/* & CLI)"]
+```
+
+- **Analyzers (`BulkPurchaseLaunderingAnalyzer`, `BalanceEnumerationAnalyzer`, `RapidCashOutAnalyzer`)**: Detect `BULK_EGIFT_LAUNDERING`, `RELOAD_VELOCITY_STACKING`, `BALANCE_CHECK_ENUMERATION`, `PRIOR_GIFT_CARD_FRAUD`, `MISMATCHED_RECIPIENT_DRAIN`, and `RAPID_CASH_OUT_REDEMPTION`.
+- **Store, EventBus, API & CLI**: `GiftCardFraudStore` maintains thread-safe event, assessment, freeze, and confirmed-fraud marker ledgers with capacity eviction and JSON persistence; `GiftCardFraudDefenseEngine` escalates `HIGH`/`CRITICAL` events to `CaseManager` and emits `GIFT_CARD_EVALUATED`, `GIFT_CARD_ABUSE_DETECTED`, `GIFT_CARD_FROZEN`, and `GIFT_CARD_FREEZE_RESOLVED`; FastAPI exposes `/v1/gift-cards/*` endpoints and Prometheus counters (`fraud_gift_card_evaluations_total`, `fraud_gift_card_signals_total`, `fraud_gift_card_freezes_total`); Typer CLI exposes `gift-card-evaluate`, `gift-card-freeze-resolve`, and `gift-card-summary`.
+
+
 ## Extension guidance
 
 
