@@ -530,3 +530,97 @@ class BalanceEnumerationAnalyzer:
                 )
 
         return signals
+
+
+class RapidCashOutAnalyzer:
+    """Detects mismatched purchaser/recipient draining and rapid redeem-after-purchase cash-out."""
+
+    def __init__(
+        self,
+        *,
+        rapid_redeem_minutes: float = 45.0,
+        high_value_amount: float = 250.0,
+        new_account_hours: float = 72.0,
+    ) -> None:
+        self.rapid_redeem_minutes = float(rapid_redeem_minutes)
+        self.high_value_amount = float(high_value_amount)
+        self.new_account_hours = float(new_account_hours)
+
+    @staticmethod
+    def _email_domain(email: str) -> str:
+        if "@" not in email:
+            return ""
+        return email.rsplit("@", 1)[1].lower()
+
+    def analyze(
+        self,
+        event: GiftCardEvent,
+        history: list[GiftCardEvent],
+        *,
+        reference_time: datetime | None = None,
+    ) -> list[GiftCardRiskSignal]:
+        now = reference_time or _parse_iso(event.timestamp)
+        signals: list[GiftCardRiskSignal] = []
+
+        if (
+            event.action_type in {GiftCardActionType.PURCHASE, GiftCardActionType.TRANSFER}
+            and event.purchaser_email
+            and event.recipient_email
+            and event.purchaser_email != event.recipient_email
+            and event.amount >= self.high_value_amount
+            and event.account_age_hours <= self.new_account_hours
+        ):
+            same_domain = self._email_domain(event.purchaser_email) == self._email_domain(
+                event.recipient_email
+            )
+            severity = 0.56 if same_domain else 0.72
+            signals.append(
+                GiftCardRiskSignal(
+                    signal_type=GiftCardSignalType.MISMATCHED_RECIPIENT_DRAIN,
+                    severity=severity,
+                    detail=(
+                        f"High-value ({event.amount:.2f}) gift-card transfer to mismatched "
+                        f"recipient on new account ({event.account_age_hours:.1f}h old)"
+                    ),
+                    evidence={
+                        "amount": round(event.amount, 2),
+                        "account_age_hours": round(event.account_age_hours, 2),
+                        "same_email_domain": same_domain,
+                    },
+                )
+            )
+
+        if event.action_type is GiftCardActionType.REDEEM:
+            cutoff = now - timedelta(minutes=self.rapid_redeem_minutes)
+            prior_funding = [
+                item
+                for item in history
+                if item.tenant_id == event.tenant_id
+                and item.card_id == event.card_id
+                and item.action_type in {GiftCardActionType.PURCHASE, GiftCardActionType.RELOAD}
+                and _parse_iso(item.timestamp) >= cutoff
+            ]
+            if prior_funding and event.amount >= self.high_value_amount * 0.5:
+                latest_funding = max(prior_funding, key=lambda item: _parse_iso(item.timestamp))
+                elapsed_min = max(
+                    0.0,
+                    (now - _parse_iso(latest_funding.timestamp)).total_seconds() / 60.0,
+                )
+                severity = _clamp(0.76 if elapsed_min <= 10.0 else 0.6)
+                signals.append(
+                    GiftCardRiskSignal(
+                        signal_type=GiftCardSignalType.RAPID_CASH_OUT_REDEMPTION,
+                        severity=severity,
+                        detail=(
+                            f"Rapid redemption of {event.amount:.2f} occurred "
+                            f"{elapsed_min:.1f}m after card funding"
+                        ),
+                        evidence={
+                            "elapsed_minutes": round(elapsed_min, 2),
+                            "redeem_amount": round(event.amount, 2),
+                            "funding_event_id": latest_funding.event_id,
+                        },
+                    )
+                )
+
+        return signals
