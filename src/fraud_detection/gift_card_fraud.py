@@ -10,7 +10,7 @@ high-risk cases to ``CaseManager``, and streams domain lifecycle events to ``Eve
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
 from uuid import uuid4
@@ -349,3 +349,96 @@ class GiftCardAssessment:
             timestamp=str(payload.get("timestamp", _utc_now_iso())),
             metadata=dict(payload.get("metadata", {})),
         )
+
+
+class BulkPurchaseLaunderingAnalyzer:
+    """Detects bulk e-gift laundering bursts and reload-velocity stacking."""
+
+    def __init__(
+        self,
+        *,
+        window_hours: float = 24.0,
+        bulk_quantity_threshold: int = 5,
+        bulk_amount_threshold: float = 1000.0,
+        reload_count_threshold: int = 4,
+        reload_amount_threshold: float = 750.0,
+    ) -> None:
+        self.window_hours = float(window_hours)
+        self.bulk_quantity_threshold = int(bulk_quantity_threshold)
+        self.bulk_amount_threshold = float(bulk_amount_threshold)
+        self.reload_count_threshold = int(reload_count_threshold)
+        self.reload_amount_threshold = float(reload_amount_threshold)
+
+    def analyze(
+        self,
+        event: GiftCardEvent,
+        history: list[GiftCardEvent],
+        *,
+        reference_time: datetime | None = None,
+    ) -> list[GiftCardRiskSignal]:
+        now = reference_time or _parse_iso(event.timestamp)
+        cutoff = now - timedelta(hours=self.window_hours)
+        recent = [
+            item
+            for item in history
+            if item.tenant_id == event.tenant_id
+            and item.account_id == event.account_id
+            and _parse_iso(item.timestamp) >= cutoff
+        ]
+        signals: list[GiftCardRiskSignal] = []
+
+        if event.action_type is GiftCardActionType.PURCHASE:
+            purchases = [item for item in recent if item.action_type is GiftCardActionType.PURCHASE]
+            total_qty = event.quantity + sum(item.quantity for item in purchases)
+            total_amount = event.amount + sum(item.amount for item in purchases)
+            if (
+                total_qty >= self.bulk_quantity_threshold
+                and total_amount >= self.bulk_amount_threshold
+            ):
+                severity = _clamp(0.55 + 0.05 * (total_qty - self.bulk_quantity_threshold))
+                signals.append(
+                    GiftCardRiskSignal(
+                        signal_type=GiftCardSignalType.BULK_EGIFT_LAUNDERING,
+                        severity=severity,
+                        detail=(
+                            f"Bulk gift-card purchase burst: {total_qty} cards "
+                            f"totaling {total_amount:.2f} in {self.window_hours:.0f}h"
+                        ),
+                        evidence={
+                            "total_quantity": total_qty,
+                            "total_amount": round(total_amount, 2),
+                            "window_hours": self.window_hours,
+                        },
+                    )
+                )
+
+        if event.action_type is GiftCardActionType.RELOAD:
+            reloads = [item for item in recent if item.action_type is GiftCardActionType.RELOAD]
+            reload_count = 1 + len(reloads)
+            reload_amount = event.amount + sum(item.amount for item in reloads)
+            if (
+                reload_count >= self.reload_count_threshold
+                or reload_amount >= self.reload_amount_threshold
+            ):
+                ratio = max(
+                    reload_count / max(1, self.reload_count_threshold),
+                    reload_amount / max(1.0, self.reload_amount_threshold),
+                )
+                severity = _clamp(0.5 + 0.15 * min(3.0, ratio))
+                signals.append(
+                    GiftCardRiskSignal(
+                        signal_type=GiftCardSignalType.RELOAD_VELOCITY_STACKING,
+                        severity=severity,
+                        detail=(
+                            f"Reload velocity stacking: {reload_count} reloads "
+                            f"totaling {reload_amount:.2f} in {self.window_hours:.0f}h"
+                        ),
+                        evidence={
+                            "reload_count": reload_count,
+                            "reload_amount": round(reload_amount, 2),
+                            "window_hours": self.window_hours,
+                        },
+                    )
+                )
+
+        return signals
