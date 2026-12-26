@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from fraud_detection.cases import CaseManager
-from fraud_detection.events import EventBus, EventType, FraudDomainEvent
+from fraud_detection.events import EventBus, EventType
 from fraud_detection.gift_card_fraud import (
     BalanceEnumerationAnalyzer,
     BulkPurchaseLaunderingAnalyzer,
@@ -259,7 +259,141 @@ def test_rapid_cashout_and_mismatched_recipient_analyzer() -> None:
         timestamp=_ts(0),
     )
     redeem_signals = analyzer.analyze(redeem, [funding])
-    assert [s.signal_type for s in redeem_signals] == [
-        GiftCardSignalType.RAPID_CASH_OUT_REDEMPTION
-    ]
+    assert [s.signal_type for s in redeem_signals] == [GiftCardSignalType.RAPID_CASH_OUT_REDEMPTION]
     assert redeem_signals[0].severity == pytest.approx(0.76)
+
+
+def test_store_eviction_filtering_and_persistence(tmp_path: Path) -> None:
+    store = GiftCardFraudStore(max_records=2)
+    for i in range(3):
+        ev = GiftCardEvent(
+            account_id=f"acct_{i}",
+            card_id=f"gc_{i}",
+            merchant_id="m_1",
+            amount=100.0 + i,
+            timestamp=_ts(i),
+        )
+        store.record_event(ev)
+        store.record_assessment(
+            GiftCardAssessment(
+                event_id=ev.event_id,
+                account_id=ev.account_id,
+                card_id=ev.card_id,
+                merchant_id="m_1",
+                action_type=GiftCardActionType.PURCHASE,
+                card_type=GiftCardType.DIGITAL_EGIFT,
+                amount=ev.amount,
+                risk_score=0.75 if i == 2 else 0.1,
+                risk_level=GiftCardRiskLevel.HIGH if i == 2 else GiftCardRiskLevel.LOW,
+                defense_action=(
+                    GiftCardDefenseAction.FREEZE_CARD if i == 2 else GiftCardDefenseAction.ALLOW
+                ),
+            )
+        )
+        store.record_freeze(
+            GiftCardFreezeRecord(
+                account_id=ev.account_id,
+                card_id=ev.card_id,
+                merchant_id="m_1",
+                event_id=ev.event_id,
+                amount=ev.amount,
+                reason="test",
+            )
+        )
+    store.mark_fraud_identifier("acct_2")
+    assert len(store.recent_events()) == 2
+    assert len(store.recent_events(tenant_id="default")) == 2
+    assert len(store.list_assessments(account_id="acct_2", risk_level="high")) == 1
+    assert len(store.list_assessments(tenant_id="other")) == 0
+    assert len(store.list_freezes(tenant_id="default", status="active")) == 2
+    assert store.summary()["fraud_markers_count"] == 1
+    assert store.summary()["protected_amount"] == 102.0
+
+    save_path = tmp_path / "gift_card_store.json"
+    store.save(save_path)
+    loaded = GiftCardFraudStore.load(save_path)
+    assert loaded.summary() == store.summary()
+    assert GiftCardFraudStore.load(tmp_path / "missing.json").summary()["total_assessments"] == 0
+
+
+def test_engine_routing_freezes_cases_and_events() -> None:
+    bus = EventBus()
+    emitted: list[EventType] = []
+    bus.subscribe(lambda ev: emitted.append(ev.event_type))
+
+    cases = CaseManager()
+    engine = GiftCardFraudDefenseEngine(case_manager=cases, event_bus=bus)
+
+    # Low risk baseline
+    low = engine.evaluate_event(
+        GiftCardEvent(
+            account_id="acct_low",
+            card_id="gc_low",
+            merchant_id="m_1",
+            amount=25.0,
+            timestamp=_ts(0),
+        )
+    )
+    assert low.risk_level is GiftCardRiskLevel.LOW
+    assert low.defense_action is GiftCardDefenseAction.ALLOW
+    assert low.freeze_id is None
+    assert low.case_id is None
+
+    # High risk via mismatched recipient on new account (severity 0.72 -> FREEZE_CARD)
+    high = engine.evaluate_event(
+        GiftCardEvent(
+            account_id="acct_hi",
+            card_id="gc_hi",
+            merchant_id="m_1",
+            amount=400.0,
+            purchaser_email="buyer@good.org",
+            recipient_email="cashout@evil.xyz",
+            account_age_hours=2.0,
+            timestamp=_ts(1),
+        )
+    )
+    assert high.risk_level is GiftCardRiskLevel.HIGH
+    assert high.defense_action is GiftCardDefenseAction.FREEZE_CARD
+    assert high.freeze_id is not None
+    assert high.case_id is not None
+
+    with pytest.raises(ValueError, match="released"):
+        engine.resolve_freeze(high.freeze_id, outcome="active")
+    with pytest.raises(KeyError, match="not found"):
+        engine.resolve_freeze("gcf_missing", outcome="released")
+
+    resolved = engine.resolve_freeze(
+        high.freeze_id,
+        outcome=GiftCardFreezeStatus.CONFIRMED_FRAUD_REVOKED,
+        note="Confirmed ATO gift-card drain",
+    )
+    assert resolved.status is GiftCardFreezeStatus.CONFIRMED_FRAUD_REVOKED
+    assert "acct_hi" in engine.store.fraud_identifiers()
+    assert "gc_hi" in engine.store.fraud_identifiers()
+
+    # Subsequent event on confirmed fraud marker triggers CRITICAL block
+    crit = engine.evaluate_event(
+        GiftCardEvent(
+            account_id="acct_hi",
+            card_id="gc_new",
+            merchant_id="m_1",
+            amount=50.0,
+            timestamp=_ts(2),
+        )
+    )
+    assert crit.risk_level is GiftCardRiskLevel.CRITICAL
+    assert crit.defense_action is GiftCardDefenseAction.BLOCK_AND_ESCALATE
+    assert EventType.GIFT_CARD_EVALUATED in emitted
+    assert EventType.GIFT_CARD_ABUSE_DETECTED in emitted
+    assert EventType.GIFT_CARD_FROZEN in emitted
+    assert EventType.GIFT_CARD_FREEZE_RESOLVED in emitted
+
+    # Route thresholds check
+    assert GiftCardFraudDefenseEngine.route_risk_and_action(0.48, []) == (
+        GiftCardRiskLevel.MEDIUM,
+        GiftCardDefenseAction.DELAY_DELIVERY,
+    )
+    assert GiftCardFraudDefenseEngine.route_risk_and_action(0.30, []) == (
+        GiftCardRiskLevel.MEDIUM,
+        GiftCardDefenseAction.REQUIRE_STEP_UP,
+    )
