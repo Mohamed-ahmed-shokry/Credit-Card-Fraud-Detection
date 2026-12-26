@@ -3649,9 +3649,9 @@ Connect `BnplFraudDefenseEngine` (Phase 63) with `UnifiedRiskOrchestrator` (Phas
 - `9e84714`..`c80c529`: Stabilized flaky `test_circuit_breaker_api_routing_and_health` in `tests/test_api.py`, added `RiskDomain.BNPL_FRAUD` and `CrossSignalPattern.BNPL_STACKING_TO_SYNTHETIC_FPD_RING` in `risk_orchestrator.py`, extended `CrossEngineAutomationBridge` (`BridgeRuleAction.CORRELATE_BNPL_FPD_RING`, `BridgePolicy` BNPL toggles, `bnpl_correlations_count`, `bnpl_engine` wiring, `BNPL_ABUSE_DETECTED`/`BNPL_PLAN_HELD` EventBus subscriptions, `_handle_bnpl_event`, `correlate_bnpl_incident`), wired `bnpl_engine` into `CrossEngineAutomationBridge` in `api.py` with `POST /v1/automation/correlate-bnpl` and `fraud_automation_bridge_bnpl_correlations_total`, added `automation-correlate-bnpl` CLI command and `BNPL Corr.` summary counter in `cli.py`, added unit/API/CLI tests, documented architecture and usage in `ARCHITECTURE.md` and `README.md`, and verified full local CI (`1314 passed`, `97.33%` total branch coverage, `build` + `twine check` passed) and 100% green remote GitHub Actions CI (run `49537751730`).
 
 
-## Phase 65 — Gift Card, Stored-Value & Prepaid Cash-Out Fraud Defense Engine (In progress)
+## Phase 65 — Gift Card, Stored-Value & Prepaid Cash-Out Fraud Defense Engine (Done)
 
-Status: In progress.
+Status: Done.
 
 ### Objective
 
@@ -3711,6 +3711,9 @@ Ship an in-process, zero-dependency Gift Card, Stored-Value & Prepaid Cash-Out F
 - Task 6: Wire `GiftCardFraudDefenseEngine` into `create_app`, add `/v1/gift-cards/*` REST endpoints and Prometheus counters in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
 - Task 7: Add `gift-card-evaluate`, `gift-card-freeze-resolve`, and `gift-card-summary` CLI commands in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
 - Task 8: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`) and verify Completion Gate with 100% Green CI.
+
+### Micro-Commits
+- `0377c80`..`2b2233e`: Implemented `src/fraud_detection/gift_card_fraud.py` (`GiftCardType`, `GiftCardActionType`, `GiftCardSignalType`, `GiftCardRiskLevel`, `GiftCardDefenseAction`, `GiftCardFreezeStatus`, `GiftCardEvent`, `GiftCardRiskSignal`, `GiftCardFreezeRecord`, `GiftCardAssessment`, `BulkPurchaseLaunderingAnalyzer`, `BalanceEnumerationAnalyzer`, `RapidCashOutAnalyzer`, `GiftCardFraudStore`, `GiftCardFraudDefenseEngine`), registered `GIFT_CARD_EVALUATED` / `GIFT_CARD_ABUSE_DETECTED` / `GIFT_CARD_FROZEN` / `GIFT_CARD_FREEZE_RESOLVED` in `events.py`, wired `/v1/gift-cards/*` REST endpoints and Prometheus counters in `api.py`, added `gift-card-evaluate` / `gift-card-freeze-resolve` / `gift-card-summary` CLI commands in `cli.py`, added unit/API/CLI tests (`tests/test_gift_card_fraud.py`, `tests/test_api.py`, `tests/test_cli.py`), updated `ARCHITECTURE.md` and `README.md`, and verified full local CI (`1324 passed`, `97.33%` total branch coverage, `build` + `twine check` passed) and 100% green remote GitHub Actions CI (run `52005994659`).
 
 
 ## Contributing to the roadmap
