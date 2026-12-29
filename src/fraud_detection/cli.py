@@ -196,6 +196,15 @@ from fraud_detection.geolocation import (
     GeoLocationTracker,
     IPGeoResolver,
 )
+from fraud_detection.gift_card_fraud import (
+    GiftCardActionType,
+    GiftCardDefenseAction,
+    GiftCardEvent,
+    GiftCardFraudDefenseEngine,
+    GiftCardFraudStore,
+    GiftCardRiskLevel,
+    GiftCardType,
+)
 from fraud_detection.graph import (
     EntityGraph,
     EntityType,
@@ -12772,6 +12781,148 @@ def bnpl_summary(
         typer.echo(f"  Assessments:         {summary_data['total_assessments']}")
         typer.echo(f"  Installment Holds:   {summary_data['total_holds']}")
         typer.echo(f"  Protected Principal: {summary_data['protected_principal_amount']:.2f}")
+        for level_key, cnt in summary_data["by_risk_level"].items():
+            typer.echo(f"    {level_key:16s}: {cnt}")
+    else:
+        typer.echo(json.dumps(summary_data, indent=2))
+
+
+def _load_gift_card_state(
+    store_file: Path,
+) -> tuple[GiftCardFraudDefenseEngine, GiftCardFraudStore]:
+    """Load persisted GiftCardFraudStore or create an empty store."""
+    store = GiftCardFraudStore.load(store_file) if store_file.exists() else GiftCardFraudStore()
+    return GiftCardFraudDefenseEngine(store=store), store
+
+
+@app.command("gift-card-evaluate")
+def gift_card_evaluate(
+    account_id: Annotated[str, typer.Option("--account", help="Account identifier.")],
+    card_id: Annotated[str, typer.Option("--card", help="Gift-card identifier.")],
+    merchant_id: Annotated[str, typer.Option("--merchant", help="Merchant identifier.")],
+    amount: Annotated[float, typer.Option("--amount", help="Transaction amount.")],
+    action_type: Annotated[
+        GiftCardActionType, typer.Option("--action", help="Gift-card action type.")
+    ] = GiftCardActionType.PURCHASE,
+    card_type: Annotated[
+        GiftCardType, typer.Option("--card-type", help="Gift-card instrument type.")
+    ] = GiftCardType.DIGITAL_EGIFT,
+    quantity: Annotated[int, typer.Option("--quantity", help="Number of cards.")] = 1,
+    purchaser_email: Annotated[
+        str, typer.Option("--purchaser-email", help="Purchaser email address.")
+    ] = "",
+    recipient_email: Annotated[
+        str, typer.Option("--recipient-email", help="Recipient email address.")
+    ] = "",
+    device_id: Annotated[str, typer.Option("--device", help="Device identifier.")] = "",
+    ip_address: Annotated[str, typer.Option("--ip", help="Client IP address.")] = "",
+    pin_check_failed: Annotated[
+        bool, typer.Option("--pin-failed", help="Whether a PIN verification failed.")
+    ] = False,
+    account_age_hours: Annotated[
+        float, typer.Option("--account-age-hours", help="Account age in hours.")
+    ] = 720.0,
+    prior_fraud: Annotated[
+        bool, typer.Option("--prior-fraud", help="Flag account/card as prior confirmed fraud.")
+    ] = False,
+    tenant_id: Annotated[
+        str, typer.Option("--tenant", "-t", help="Tenant identifier.")
+    ] = "default",
+    store_file: Annotated[
+        Path,
+        typer.Option("--store-file", "-s", help="Path to gift-card state JSON file."),
+    ] = Path("gift_card_fraud_store.json"),
+    output_format: Annotated[
+        str, typer.Option("--format", "-f", help="Output format (table or json).")
+    ] = "table",
+) -> None:
+    """Evaluate a gift-card or stored-value event for laundering, enumeration, or cash-out."""
+    engine, store = _load_gift_card_state(store_file)
+    try:
+        event = GiftCardEvent(
+            account_id=account_id,
+            card_id=card_id,
+            merchant_id=merchant_id,
+            amount=amount,
+            action_type=action_type,
+            card_type=card_type,
+            quantity=quantity,
+            purchaser_email=purchaser_email,
+            recipient_email=recipient_email,
+            device_id=device_id,
+            ip_address=ip_address,
+            pin_check_failed=pin_check_failed,
+            account_age_hours=account_age_hours,
+            prior_fraud_flag=prior_fraud,
+            tenant_id=tenant_id,
+        )
+    except ValueError as exc:
+        _abort(str(exc))
+    assessment = engine.evaluate_event(event)
+    store.save(store_file)
+    if output_format.lower() == "table":
+        typer.echo(f"Gift-Card Assessment {assessment.assessment_id}:")
+        typer.echo(f"  Risk Score: {assessment.risk_score:.4f}")
+        typer.echo(f"  Risk Level: {GiftCardRiskLevel(assessment.risk_level).value}")
+        typer.echo(f"  Action:     {GiftCardDefenseAction(assessment.defense_action).value}")
+        if assessment.freeze_id:
+            typer.echo(f"  Freeze ID:  {assessment.freeze_id}")
+    else:
+        typer.echo(json.dumps(assessment.to_dict(), indent=2))
+
+
+@app.command("gift-card-freeze-resolve")
+def gift_card_freeze_resolve(
+    freeze_id: Annotated[str, typer.Option("--freeze-id", help="Gift-card freeze ID.")],
+    outcome: Annotated[
+        str,
+        typer.Option("--outcome", help="Resolution outcome (released or confirmed_fraud_revoked)."),
+    ],
+    note: Annotated[str, typer.Option("--note", help="Audit note.")] = "",
+    store_file: Annotated[
+        Path,
+        typer.Option("--store-file", "-s", help="Path to gift-card state JSON file."),
+    ] = Path("gift_card_fraud_store.json"),
+    output_format: Annotated[
+        str, typer.Option("--format", "-f", help="Output format (table or json).")
+    ] = "table",
+) -> None:
+    """Resolve an active gift-card freeze."""
+    engine, store = _load_gift_card_state(store_file)
+    try:
+        freeze = engine.resolve_freeze(freeze_id, outcome=outcome, note=note)
+    except (KeyError, ValueError) as exc:
+        _abort(str(exc))
+    store.save(store_file)
+    if output_format.lower() == "table":
+        typer.echo(f"Gift-Card Freeze {freeze.freeze_id}: {freeze.status}")
+        if freeze.resolution_note:
+            typer.echo(f"  Note: {freeze.resolution_note}")
+    else:
+        typer.echo(json.dumps(freeze.to_dict(), indent=2))
+
+
+@app.command("gift-card-summary")
+def gift_card_summary(
+    tenant_id: Annotated[
+        str | None, typer.Option("--tenant", "-t", help="Optional tenant filter.")
+    ] = None,
+    store_file: Annotated[
+        Path,
+        typer.Option("--store-file", "-s", help="Path to gift-card state JSON file."),
+    ] = Path("gift_card_fraud_store.json"),
+    output_format: Annotated[
+        str, typer.Option("--format", "-f", help="Output format (table or json).")
+    ] = "table",
+) -> None:
+    """Display summary metrics of gift-card fraud evaluations and freezes."""
+    _, store = _load_gift_card_state(store_file)
+    summary_data = store.summary(tenant_id=tenant_id)
+    if output_format.lower() == "table":
+        typer.echo("Gift-Card & Stored-Value Defense Summary:")
+        typer.echo(f"  Assessments:      {summary_data['total_assessments']}")
+        typer.echo(f"  Freezes:          {summary_data['total_freezes']}")
+        typer.echo(f"  Protected Amount: {summary_data['protected_amount']:.2f}")
         for level_key, cnt in summary_data["by_risk_level"].items():
             typer.echo(f"    {level_key:16s}: {cnt}")
     else:

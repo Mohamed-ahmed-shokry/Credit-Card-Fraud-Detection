@@ -200,6 +200,18 @@ from fraud_detection.geolocation import (
     GeoLocationTracker,
     IPGeoResolver,
 )
+from fraud_detection.gift_card_fraud import (
+    GiftCardActionType,
+    GiftCardAssessment,
+    GiftCardDefenseAction,
+    GiftCardEvent,
+    GiftCardFraudDefenseEngine,
+    GiftCardFreezeRecord,
+    GiftCardFreezeStatus,
+    GiftCardRiskLevel,
+    GiftCardSignalType,
+    GiftCardType,
+)
 from fraud_detection.graph import (
     EntityGraph,
     EntityType,
@@ -3267,6 +3279,101 @@ def _bnpl_hold_to_response(hold: InstallmentPlanHold) -> BnplHoldResponse:
     return BnplHoldResponse(**hold.to_dict())
 
 
+class GiftCardEvaluateRequest(BaseModel):
+    """Request payload for evaluating a gift-card or stored-value event."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    account_id: str = Field(..., min_length=1)
+    card_id: str = Field(..., min_length=1)
+    merchant_id: str = Field(..., min_length=1)
+    amount: float = Field(..., ge=0.0)
+    action_type: GiftCardActionType = GiftCardActionType.PURCHASE
+    card_type: GiftCardType = GiftCardType.DIGITAL_EGIFT
+    quantity: int = Field(default=1, ge=1)
+    purchaser_email: str = Field(default="")
+    recipient_email: str = Field(default="")
+    device_id: str = Field(default="")
+    ip_address: str = Field(default="")
+    pin_check_failed: bool = False
+    account_age_hours: float = Field(default=720.0, ge=0.0)
+    prior_fraud_flag: bool = False
+    tenant_id: str = Field(default="default")
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class GiftCardAssessmentResponse(BaseModel):
+    """Response payload for a gift-card fraud assessment."""
+
+    assessment_id: str
+    event_id: str
+    account_id: str
+    card_id: str
+    merchant_id: str
+    action_type: str
+    card_type: str
+    amount: float
+    risk_score: float
+    risk_level: str
+    defense_action: str
+    signals: list[dict[str, Any]]
+    freeze_id: str | None = None
+    case_id: str | None = None
+    tenant_id: str
+    timestamp: str
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class GiftCardAssessmentListResponse(BaseModel):
+    """Paginated list of gift-card fraud assessments."""
+
+    total: int
+    assessments: list[GiftCardAssessmentResponse]
+
+
+class GiftCardFreezeResponse(BaseModel):
+    """Response payload for a reversible gift-card freeze record."""
+
+    freeze_id: str
+    account_id: str
+    card_id: str
+    merchant_id: str
+    event_id: str
+    amount: float
+    reason: str
+    tenant_id: str
+    status: str
+    created_at: str
+    resolved_at: str | None = None
+    resolution_note: str = ""
+
+
+class GiftCardFreezeListResponse(BaseModel):
+    """Paginated list of gift-card freeze records."""
+
+    total: int
+    freezes: list[GiftCardFreezeResponse]
+
+
+class GiftCardFreezeResolveRequest(BaseModel):
+    """Request payload for resolving an active gift-card freeze."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    outcome: GiftCardFreezeStatus
+    note: str = Field(default="")
+
+
+def _gift_card_assessment_to_response(
+    assessment: GiftCardAssessment,
+) -> GiftCardAssessmentResponse:
+    return GiftCardAssessmentResponse(**assessment.to_dict())
+
+
+def _gift_card_freeze_to_response(freeze: GiftCardFreezeRecord) -> GiftCardFreezeResponse:
+    return GiftCardFreezeResponse(**freeze.to_dict())
+
+
 def create_app(
     *,
     model: FraudModel | None = None,
@@ -3364,6 +3471,7 @@ def create_app(
     card_testing_engine: CardTestingDefenseEngine | None = None,
     promo_abuse_engine: PromoAbuseDefenseEngine | None = None,
     bnpl_engine: BnplFraudDefenseEngine | None = None,
+    gift_card_engine: GiftCardFraudDefenseEngine | None = None,
 ) -> FastAPI:
     """Create an application using an injected model or a trusted artifact path.
 
@@ -4079,6 +4187,24 @@ def create_app(
         ["tenant_id", "status"],
         registry=metrics_registry,
     )
+    gift_card_evaluations_counter = Counter(
+        "fraud_gift_card_evaluations_total",
+        "Total gift-card and stored-value fraud evaluations performed.",
+        ["tenant_id", "risk_level", "action"],
+        registry=metrics_registry,
+    )
+    gift_card_signals_counter = Counter(
+        "fraud_gift_card_signals_total",
+        "Total gift-card fraud signals detected by signal type.",
+        ["tenant_id", "signal_type"],
+        registry=metrics_registry,
+    )
+    gift_card_freezes_counter = Counter(
+        "fraud_gift_card_freezes_total",
+        "Total gift-card freezes placed or resolved.",
+        ["tenant_id", "status"],
+        registry=metrics_registry,
+    )
     merchant_anomalies_counter = Counter(
         "fraud_merchant_anomalies_total",
         "Total merchant risk and chargeback anomalies detected by anomaly type.",
@@ -4727,6 +4853,14 @@ def create_app(
         application.state.bnpl_evaluations_counter = bnpl_evaluations_counter
         application.state.bnpl_signals_counter = bnpl_signals_counter
         application.state.bnpl_holds_counter = bnpl_holds_counter
+        resolved_gift_card_engine = gift_card_engine or GiftCardFraudDefenseEngine(
+            case_manager=application.state.case_manager,
+            event_bus=resolved_event_bus,
+        )
+        application.state.gift_card_engine = resolved_gift_card_engine
+        application.state.gift_card_evaluations_counter = gift_card_evaluations_counter
+        application.state.gift_card_signals_counter = gift_card_signals_counter
+        application.state.gift_card_freezes_counter = gift_card_freezes_counter
         resolved_automation_bridge = automation_bridge or CrossEngineAutomationBridge(
             event_bus=resolved_event_bus,
             orchestrator=resolved_risk_orchestrator,
@@ -11286,6 +11420,185 @@ def create_app(
         engine: BnplFraudDefenseEngine | None = getattr(request.app.state, "bnpl_engine", None)
         if engine is None:
             return {"status": "uninitialized", "total_assessments": 0, "total_holds": 0}
+        return {**engine.store.summary(tenant_id=tenant_id), "status": "operational"}
+
+    @application.post(
+        "/v1/gift-cards/evaluate",
+        response_model=GiftCardAssessmentResponse,
+        responses={500: {"description": "Gift-card fraud engine not initialized."}},
+        tags=["gift-cards"],
+    )
+    async def gift_card_evaluate_endpoint(
+        request: Request,
+        payload: GiftCardEvaluateRequest,
+    ) -> GiftCardAssessmentResponse | JSONResponse:
+        """Evaluate a gift-card or stored-value event for laundering, enumeration, or cash-out."""
+        engine: GiftCardFraudDefenseEngine | None = getattr(
+            request.app.state, "gift_card_engine", None
+        )
+        if engine is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Gift-card fraud engine not initialized."},
+            )
+        event = GiftCardEvent(
+            account_id=payload.account_id,
+            card_id=payload.card_id,
+            merchant_id=payload.merchant_id,
+            amount=payload.amount,
+            action_type=payload.action_type,
+            card_type=payload.card_type,
+            quantity=payload.quantity,
+            purchaser_email=payload.purchaser_email,
+            recipient_email=payload.recipient_email,
+            device_id=payload.device_id,
+            ip_address=payload.ip_address,
+            pin_check_failed=payload.pin_check_failed,
+            account_age_hours=payload.account_age_hours,
+            prior_fraud_flag=payload.prior_fraud_flag,
+            tenant_id=payload.tenant_id,
+            metadata=payload.metadata,
+        )
+        assessment = engine.evaluate_event(event)
+        eval_c = getattr(request.app.state, "gift_card_evaluations_counter", None)
+        if eval_c is not None:
+            eval_c.labels(
+                tenant_id=assessment.tenant_id,
+                risk_level=GiftCardRiskLevel(assessment.risk_level).value,
+                action=GiftCardDefenseAction(assessment.defense_action).value,
+            ).inc()
+        sig_c = getattr(request.app.state, "gift_card_signals_counter", None)
+        if sig_c is not None:
+            for sig in assessment.signals:
+                sig_c.labels(
+                    tenant_id=assessment.tenant_id,
+                    signal_type=GiftCardSignalType(sig.signal_type).value,
+                ).inc()
+        freeze_c = getattr(request.app.state, "gift_card_freezes_counter", None)
+        if freeze_c is not None and assessment.freeze_id is not None:
+            freeze_c.labels(
+                tenant_id=assessment.tenant_id,
+                status=GiftCardFreezeStatus.ACTIVE.value,
+            ).inc()
+        return _gift_card_assessment_to_response(assessment)
+
+    @application.get(
+        "/v1/gift-cards/assessments",
+        response_model=GiftCardAssessmentListResponse,
+        responses={500: {"description": "Gift-card fraud engine not initialized."}},
+        tags=["gift-cards"],
+    )
+    async def gift_card_list_assessments_endpoint(
+        request: Request,
+        tenant_id: str | None = None,
+        account_id: str | None = None,
+        risk_level: GiftCardRiskLevel | None = None,
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> GiftCardAssessmentListResponse | JSONResponse:
+        """List gift-card fraud assessments with optional filters."""
+        engine: GiftCardFraudDefenseEngine | None = getattr(
+            request.app.state, "gift_card_engine", None
+        )
+        if engine is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Gift-card fraud engine not initialized."},
+            )
+        items = engine.store.list_assessments(
+            tenant_id=tenant_id,
+            account_id=account_id,
+            risk_level=risk_level,
+            limit=limit,
+        )
+        return GiftCardAssessmentListResponse(
+            total=len(items),
+            assessments=[_gift_card_assessment_to_response(item) for item in items],
+        )
+
+    @application.get(
+        "/v1/gift-cards/freezes",
+        response_model=GiftCardFreezeListResponse,
+        responses={500: {"description": "Gift-card fraud engine not initialized."}},
+        tags=["gift-cards"],
+    )
+    async def gift_card_list_freezes_endpoint(
+        request: Request,
+        tenant_id: str | None = None,
+        status: GiftCardFreezeStatus | None = None,
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> GiftCardFreezeListResponse | JSONResponse:
+        """List reversible gift-card freezes."""
+        engine: GiftCardFraudDefenseEngine | None = getattr(
+            request.app.state, "gift_card_engine", None
+        )
+        if engine is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Gift-card fraud engine not initialized."},
+            )
+        items = engine.store.list_freezes(tenant_id=tenant_id, status=status, limit=limit)
+        return GiftCardFreezeListResponse(
+            total=len(items),
+            freezes=[_gift_card_freeze_to_response(item) for item in items],
+        )
+
+    @application.post(
+        "/v1/gift-cards/freezes/{freeze_id}/resolve",
+        response_model=GiftCardFreezeResponse,
+        responses={
+            400: {"description": "Invalid resolution outcome."},
+            404: {"description": "Gift-card freeze not found."},
+            500: {"description": "Gift-card fraud engine not initialized."},
+        },
+        tags=["gift-cards"],
+    )
+    async def gift_card_resolve_freeze_endpoint(
+        request: Request,
+        freeze_id: str,
+        payload: GiftCardFreezeResolveRequest,
+    ) -> GiftCardFreezeResponse | JSONResponse:
+        """Resolve an active gift-card freeze."""
+        engine: GiftCardFraudDefenseEngine | None = getattr(
+            request.app.state, "gift_card_engine", None
+        )
+        if engine is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Gift-card fraud engine not initialized."},
+            )
+        try:
+            freeze = engine.resolve_freeze(
+                freeze_id,
+                outcome=payload.outcome,
+                note=payload.note,
+            )
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"detail": str(exc)})
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
+        freeze_c = getattr(request.app.state, "gift_card_freezes_counter", None)
+        if freeze_c is not None:
+            freeze_c.labels(
+                tenant_id=freeze.tenant_id,
+                status=GiftCardFreezeStatus(freeze.status).value,
+            ).inc()
+        return _gift_card_freeze_to_response(freeze)
+
+    @application.get(
+        "/v1/gift-cards/metrics",
+        response_model=dict[str, Any],
+        tags=["gift-cards"],
+    )
+    async def gift_card_metrics_endpoint(
+        request: Request,
+        tenant_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Return operational summary metrics for the gift-card defense engine."""
+        engine: GiftCardFraudDefenseEngine | None = getattr(
+            request.app.state, "gift_card_engine", None
+        )
+        if engine is None:
+            return {"status": "uninitialized", "total_assessments": 0, "total_freezes": 0}
         return {**engine.store.summary(tenant_id=tenant_id), "status": "operational"}
 
     @application.get(

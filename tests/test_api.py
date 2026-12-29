@@ -8342,3 +8342,115 @@ def test_automation_bridge_bnpl_correlation_api(
             json={"borrower_id": "b-missing"},
         )
         assert err.status_code == 500
+
+
+def test_gift_card_api_end_to_end_and_metrics(api_context: tuple[Path, Any, Path]) -> None:
+    """Validate /v1/gift-cards/* evaluation, freezes, resolution, metrics, and Prometheus."""
+    _, model, _ = api_context
+    app = create_app(model=model)
+
+    with TestClient(app) as client:
+        # 1. High-value mismatched recipient on new account -> FREEZE_CARD
+        ev = client.post(
+            "/v1/gift-cards/evaluate",
+            json={
+                "account_id": "gc-api-1",
+                "card_id": "card-api-1",
+                "merchant_id": "merch-gc-1",
+                "amount": 500.0,
+                "action_type": "purchase",
+                "card_type": "digital_egift",
+                "purchaser_email": "buyer@good.org",
+                "recipient_email": "drain@burner.xyz",
+                "account_age_hours": 2.0,
+                "tenant_id": "tenant-gc",
+            },
+        )
+        assert ev.status_code == 200
+        body = ev.json()
+        assert body["risk_level"] == "high"
+        assert body["defense_action"] == "freeze_card"
+        assert body["freeze_id"] is not None
+        assert body["case_id"] is not None
+        fid = body["freeze_id"]
+
+        # 2. List assessments and freezes
+        list_a = client.get("/v1/gift-cards/assessments?tenant_id=tenant-gc&risk_level=high")
+        assert list_a.status_code == 200
+        assert list_a.json()["total"] == 1
+
+        list_f = client.get("/v1/gift-cards/freezes?status=active")
+        assert list_f.status_code == 200
+        assert list_f.json()["total"] == 1
+
+        # 3. Resolve freeze
+        res = client.post(
+            f"/v1/gift-cards/freezes/{fid}/resolve",
+            json={
+                "outcome": "confirmed_fraud_revoked",
+                "note": "Confirmed gift-card laundering",
+            },
+        )
+        assert res.status_code == 200
+        assert res.json()["status"] == "confirmed_fraud_revoked"
+
+        # 4. Summary & Prometheus metrics
+        met = client.get("/v1/gift-cards/metrics?tenant_id=tenant-gc")
+        assert met.status_code == 200
+        assert met.json()["status"] == "operational"
+        assert met.json()["total_assessments"] == 1
+        assert met.json()["freezes_by_status"]["confirmed_fraud_revoked"] == 1
+
+        prom = client.get("/metrics")
+        assert prom.status_code == 200
+        assert "fraud_gift_card_evaluations_total" in prom.text
+        assert "fraud_gift_card_signals_total" in prom.text
+        assert "fraud_gift_card_freezes_total" in prom.text
+
+
+def test_gift_card_api_error_branches(api_context: tuple[Path, Any, Path]) -> None:
+    """Validate 400, 404, and 500 error branches on /v1/gift-cards/* endpoints."""
+    _, model, _ = api_context
+    app = create_app(model=model)
+
+    with TestClient(app) as client:
+        assert (
+            client.post(
+                "/v1/gift-cards/freezes/missing/resolve",
+                json={"outcome": "released"},
+            ).status_code
+            == 404
+        )
+        assert (
+            client.post(
+                "/v1/gift-cards/freezes/any/resolve",
+                json={"outcome": "active"},
+            ).status_code
+            == 400
+        )
+
+        app.state.gift_card_engine = None
+        assert (
+            client.post(
+                "/v1/gift-cards/evaluate",
+                json={
+                    "account_id": "a1",
+                    "card_id": "c1",
+                    "merchant_id": "m1",
+                    "amount": 50.0,
+                },
+            ).status_code
+            == 500
+        )
+        assert client.get("/v1/gift-cards/assessments").status_code == 500
+        assert client.get("/v1/gift-cards/freezes").status_code == 500
+        assert (
+            client.post(
+                "/v1/gift-cards/freezes/f1/resolve",
+                json={"outcome": "released"},
+            ).status_code
+            == 500
+        )
+        uninit = client.get("/v1/gift-cards/metrics")
+        assert uninit.status_code == 200
+        assert uninit.json()["status"] == "uninitialized"

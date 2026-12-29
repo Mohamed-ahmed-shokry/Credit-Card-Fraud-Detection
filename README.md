@@ -2526,6 +2526,39 @@ FastAPI BNPL Bridge Correlation REST endpoint:
 - `POST /v1/automation/policy`: Supports `auto_forward_bnpl_signals` and `auto_hold_bnpl_plans` runtime policy toggles.
 - Prometheus metric: `fraud_automation_bridge_bnpl_correlations_total`.
 
+### Gift Card, Stored-Value & Prepaid Cash-Out Fraud Defense (Phase 65)
+
+```bash
+# Evaluate a gift-card purchase, reload, balance check, transfer, or redemption
+fraud-detect gift-card-evaluate \
+  --account acct_101 \
+  --card gc_909 \
+  --merchant merch_gc_1 \
+  --amount 500.0 \
+  --purchaser-email buyer@good.org \
+  --recipient-email drain@burner.xyz \
+  --account-age-hours 2.0 \
+  --format table
+
+# Resolve an active gift-card freeze (released or confirmed_fraud_revoked)
+fraud-detect gift-card-freeze-resolve \
+  --freeze-id gcf_1234567890ab \
+  --outcome confirmed_fraud_revoked \
+  --note "Confirmed gift-card laundering" \
+  --format table
+
+# View gift-card & stored-value defense summary
+fraud-detect gift-card-summary --format table
+```
+
+FastAPI Gift-Card Fraud Defense REST endpoints:
+- `POST /v1/gift-cards/evaluate`: Evaluate a gift-card/stored-value event and automatically freeze cards on high/critical laundering, enumeration, or rapid cash-out risk.
+- `GET /v1/gift-cards/assessments`: List gift-card fraud assessments with optional `?tenant_id=`, `?account_id=`, and `?risk_level=` filters.
+- `GET /v1/gift-cards/freezes`: List active or resolved gift-card freezes.
+- `POST /v1/gift-cards/freezes/{freeze_id}/resolve`: Resolve an active freeze (`released` or `confirmed_fraud_revoked`) with an audit note and automatic fraud-marker registration.
+- `GET /v1/gift-cards/metrics`: Inspect operational gift-card counts, protected amount, and freeze statuses.
+- Prometheus metrics: `fraud_gift_card_evaluations_total`, `fraud_gift_card_signals_total`, `fraud_gift_card_freezes_total`.
+
 ## Reference label-delay analysis
 
 

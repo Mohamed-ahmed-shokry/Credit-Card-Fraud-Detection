@@ -12388,3 +12388,129 @@ def test_automation_correlate_bnpl_cli_and_summary(tmp_path: Path) -> None:
     sum_json = runner.invoke(app, ["automation-summary", "-s", str(store_file), "-f", "json"])
     assert sum_json.exit_code == 0, sum_json.output
     assert json.loads(sum_json.stdout)["bnpl_correlations_count"] == 2
+
+
+def test_cli_gift_card_commands(tmp_path: Path) -> None:
+    """Validate gift-card-evaluate, gift-card-freeze-resolve, and gift-card-summary CLI flows."""
+    store_file = tmp_path / "gc_store.json"
+
+    # 1. Invalid amount -> exit 2
+    bad = runner.invoke(
+        app,
+        [
+            "gift-card-evaluate",
+            "--account",
+            "acct-bad",
+            "--card",
+            "gc-bad",
+            "--merchant",
+            "m1",
+            "--amount",
+            "-10",
+            "-s",
+            str(store_file),
+        ],
+    )
+    assert bad.exit_code == 2
+
+    # 2. High-risk mismatched recipient -> freeze created (JSON)
+    res_json = runner.invoke(
+        app,
+        [
+            "gift-card-evaluate",
+            "--account",
+            "acct-gc-cli",
+            "--card",
+            "gc-cli-1",
+            "--merchant",
+            "m-elec",
+            "--amount",
+            "450.0",
+            "--purchaser-email",
+            "alice@good.org",
+            "--recipient-email",
+            "bob@burner.xyz",
+            "--account-age-hours",
+            "2.0",
+            "-t",
+            "tenant-gc-cli",
+            "-s",
+            str(store_file),
+            "-f",
+            "json",
+        ],
+    )
+    assert res_json.exit_code == 0, res_json.output
+    assessment = json.loads(res_json.stdout)
+    assert assessment["risk_level"] == "high"
+    assert assessment["defense_action"] == "freeze_card"
+    freeze_id = assessment["freeze_id"]
+    assert freeze_id is not None
+
+    # 3. Table output on follow-up evaluate
+    res_tbl = runner.invoke(
+        app,
+        [
+            "gift-card-evaluate",
+            "--account",
+            "acct-gc-ok",
+            "--card",
+            "gc-cli-2",
+            "--merchant",
+            "m-elec",
+            "--amount",
+            "25.0",
+            "-s",
+            str(store_file),
+            "-f",
+            "table",
+        ],
+    )
+    assert res_tbl.exit_code == 0, res_tbl.output
+    assert "Gift-Card Assessment" in res_tbl.stdout
+
+    # 4. Resolve freeze (table + missing error)
+    res_miss = runner.invoke(
+        app,
+        [
+            "gift-card-freeze-resolve",
+            "--freeze-id",
+            "gcf_missing",
+            "--outcome",
+            "released",
+            "-s",
+            str(store_file),
+        ],
+    )
+    assert res_miss.exit_code == 2
+
+    res_fix = runner.invoke(
+        app,
+        [
+            "gift-card-freeze-resolve",
+            "--freeze-id",
+            freeze_id,
+            "--outcome",
+            "confirmed_fraud_revoked",
+            "--note",
+            "Confirmed laundering",
+            "-s",
+            str(store_file),
+            "-f",
+            "table",
+        ],
+    )
+    assert res_fix.exit_code == 0, res_fix.output
+    assert "confirmed_fraud_revoked" in res_fix.stdout
+
+    # 5. Summary (table + JSON)
+    sum_tbl = runner.invoke(app, ["gift-card-summary", "-s", str(store_file), "-f", "table"])
+    assert sum_tbl.exit_code == 0, sum_tbl.output
+    assert "Gift-Card & Stored-Value Defense Summary:" in sum_tbl.stdout
+
+    sum_json = runner.invoke(app, ["gift-card-summary", "-s", str(store_file), "-f", "json"])
+    assert sum_json.exit_code == 0, sum_json.output
+    summary = json.loads(sum_json.stdout)
+    assert summary["total_assessments"] == 2
+    assert summary["total_freezes"] == 1
+    assert summary["fraud_markers_count"] == 2

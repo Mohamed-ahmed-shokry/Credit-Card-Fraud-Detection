@@ -151,6 +151,10 @@ class EventType(StrEnum):
     BNPL_ABUSE_DETECTED = "fraud.bnpl.abuse_detected"
     BNPL_PLAN_HELD = "fraud.bnpl.plan_held"
     BNPL_HOLD_RESOLVED = "fraud.bnpl.hold_resolved"
+    GIFT_CARD_EVALUATED = "fraud.gift_card.evaluated"
+    GIFT_CARD_ABUSE_DETECTED = "fraud.gift_card.abuse_detected"
+    GIFT_CARD_FROZEN = "fraud.gift_card.frozen"
+    GIFT_CARD_FREEZE_RESOLVED = "fraud.gift_card.freeze_resolved"
 
 
 class EventDeliveryStatus(StrEnum):
