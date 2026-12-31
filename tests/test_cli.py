@@ -12613,3 +12613,131 @@ def test_automation_correlate_gift_card_cli_and_summary(tmp_path: Path) -> None:
     sum_json = runner.invoke(app, ["automation-summary", "-s", str(store_file), "-f", "json"])
     assert sum_json.exit_code == 0, sum_json.output
     assert json.loads(sum_json.stdout)["gift_card_correlations_count"] == 2
+
+
+def test_refund_cli_commands_end_to_end(tmp_path: Path) -> None:
+    store_file = tmp_path / "refund_store.json"
+
+    # Evaluate high-risk ghost refund in JSON
+    eval_res = runner.invoke(
+        app,
+        [
+            "refund-evaluate",
+            "--account",
+            "acct-rf-cli",
+            "--order",
+            "ord-rf-cli",
+            "--merchant",
+            "merch-rf-cli",
+            "--amount",
+            "300.0",
+            "--purchase-amount",
+            "300.0",
+            "--method",
+            "different_card",
+            "--orig-card-fp",
+            "fp_1",
+            "--payout-card-fp",
+            "fp_2",
+            "--no-receipt",
+            "--no-item",
+            "-s",
+            str(store_file),
+            "-f",
+            "json",
+        ],
+    )
+    assert eval_res.exit_code == 0, eval_res.output
+    payload = json.loads(eval_res.stdout)
+    assert payload["risk_level"] == "critical"
+    assert payload["hold_id"] is not None
+    hold_id = payload["hold_id"]
+
+    # Table output for low-risk refund
+    low_res = runner.invoke(
+        app,
+        [
+            "refund-evaluate",
+            "--account",
+            "acct-rf-ok",
+            "--order",
+            "ord-rf-ok",
+            "--merchant",
+            "merch-rf-cli",
+            "--amount",
+            "20.0",
+            "--purchase-amount",
+            "100.0",
+            "-s",
+            str(store_file),
+            "-f",
+            "table",
+        ],
+    )
+    assert low_res.exit_code == 0, low_res.output
+    assert "Refund Assessment" in low_res.stdout
+
+    # Validation error branch
+    bad_eval = runner.invoke(
+        app,
+        [
+            "refund-evaluate",
+            "--account",
+            "a",
+            "--order",
+            "o",
+            "--merchant",
+            "m",
+            "--amount",
+            "-5.0",
+            "-s",
+            str(store_file),
+        ],
+    )
+    assert bad_eval.exit_code == 2
+
+    # Resolve hold (error + success table + JSON)
+    bad_res = runner.invoke(
+        app,
+        [
+            "refund-hold-resolve",
+            "--hold-id",
+            "rfh_missing",
+            "--outcome",
+            "released",
+            "-s",
+            str(store_file),
+        ],
+    )
+    assert bad_res.exit_code == 2
+
+    ok_res = runner.invoke(
+        app,
+        [
+            "refund-hold-resolve",
+            "--hold-id",
+            hold_id,
+            "--outcome",
+            "confirmed_fraud_denied",
+            "--note",
+            "Confirmed ghost refund",
+            "-s",
+            str(store_file),
+            "-f",
+            "table",
+        ],
+    )
+    assert ok_res.exit_code == 0, ok_res.output
+    assert "confirmed_fraud_denied" in ok_res.stdout
+
+    # Summary table and JSON
+    sum_tbl = runner.invoke(app, ["refund-summary", "-s", str(store_file), "-f", "table"])
+    assert sum_tbl.exit_code == 0, sum_tbl.output
+    assert "Refund & Return Fraud Defense Summary:" in sum_tbl.stdout
+
+    sum_json = runner.invoke(app, ["refund-summary", "-s", str(store_file), "-f", "json"])
+    assert sum_json.exit_code == 0, sum_json.output
+    data = json.loads(sum_json.stdout)
+    assert data["total_assessments"] == 2
+    assert data["total_holds"] == 1
+    assert data["active_holds"] == 0
