@@ -1677,8 +1677,7 @@ class CrossEngineAutomationBridge:
                     source_event_id=source_event_id,
                     source_event_type=source_event_type,
                     detail=(
-                        f"Account '{account_id}' is within "
-                        f"{self.policy.cooldown_seconds}s cooldown"
+                        f"Account '{account_id}' is within {self.policy.cooldown_seconds}s cooldown"
                     ),
                     dispatched_at=now.isoformat(),
                 )
