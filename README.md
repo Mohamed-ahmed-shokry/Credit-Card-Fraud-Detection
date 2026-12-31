@@ -2580,6 +2580,41 @@ FastAPI Gift-Card Bridge Correlation REST endpoint:
 - Policy toggles on `POST /v1/automation/policy`: `auto_forward_gift_card_signals`, `auto_freeze_gift_cards`.
 - Prometheus metric: `fraud_automation_bridge_gift_card_correlations_total`.
 
+### Refund, Return & Credit-Voucher Fraud Defense (Phase 67)
+
+```bash
+# Evaluate a refund, return, or credit-voucher event for abuse and collusion
+fraud-detect refund-evaluate \
+  --account acct_rf_101 \
+  --order ord_rf_909 \
+  --merchant merch_retail_1 \
+  --amount 250.0 \
+  --purchase-amount 250.0 \
+  --method different_card \
+  --orig-card-fp fp_orig \
+  --payout-card-fp fp_new \
+  --no-receipt \
+  --no-item \
+  --format table
+
+# Resolve an active refund payout hold (released or confirmed_fraud_denied)
+fraud-detect refund-hold-resolve \
+  --hold-id rfh_xxxxxxxxxxxx \
+  --outcome confirmed_fraud_denied \
+  --note "Confirmed ghost refund"
+
+# Display refund fraud defense summary
+fraud-detect refund-summary --format table
+```
+
+FastAPI Refund Fraud Defense REST endpoints:
+- `POST /v1/refunds/evaluate`: Evaluate a refund/return event and place reversible holds or escalate to `CaseManager`.
+- `GET /v1/refunds/assessments`: List refund fraud assessments with optional tenant/account/risk filters.
+- `GET /v1/refunds/holds`: List reversible refund payout holds.
+- `POST /v1/refunds/holds/{hold_id}/resolve`: Resolve an active refund payout hold.
+- `GET /v1/refunds/metrics`: Return operational summary metrics.
+- Prometheus metrics: `fraud_refund_evaluations_total`, `fraud_refund_signals_total`, `fraud_refund_holds_total`.
+
 ## Reference label-delay analysis
 
 
