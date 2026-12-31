@@ -48,6 +48,7 @@ class RiskDomain(StrEnum):
     CARD_TESTING = "card_testing"
     PROMO_ABUSE = "promo_abuse"
     BNPL_FRAUD = "bnpl_fraud"
+    GIFT_CARD_FRAUD = "gift_card_fraud"
     TRANSACTION = "transaction"
     CUSTOM = "custom"
 
@@ -95,6 +96,7 @@ DEFAULT_DOMAIN_WEIGHTS: dict[str, float] = {
     RiskDomain.CARD_TESTING.value: 1.15,
     RiskDomain.PROMO_ABUSE.value: 1.05,
     RiskDomain.BNPL_FRAUD.value: 1.10,
+    RiskDomain.GIFT_CARD_FRAUD.value: 1.10,
     RiskDomain.TRANSACTION.value: 1.00,
     RiskDomain.CUSTOM.value: 0.90,
 }
