@@ -1210,6 +1210,25 @@ flowchart LR
 - **Automation Bridge**: Adds `BridgeRuleAction.CORRELATE_GIFT_CARD_CASHOUT_RING`, `BridgePolicy.auto_forward_gift_card_signals` / `auto_freeze_gift_cards`, `gift_card_correlations_count` summary tracking, `gift_card_engine` wiring, EventBus subscriptions (total `14`), and `correlate_gift_card_incident(...)`.
 
 
+## Refund, Return & Credit-Voucher Fraud Defense Engine (Phase 67)
+
+Phase 67 adds an in-process, zero-dependency `RefundFraudDefenseEngine` (`src/fraud_detection/refund_fraud.py`) that detects wardrobing/excessive return velocity, high refund-to-spend ratios, return-to-different-card payouts, cross-account return cycling, phantom/ghost no-receipt refunds, merchant employee refund collusion, and prior confirmed refund fraud markers:
+
+```mermaid
+flowchart LR
+    Req["Refund / Return Event\n(REST API or CLI)"] --> Eng["RefundFraudDefenseEngine"]
+    Eng --> A1["ExcessiveReturnAnalyzer\n(velocity & ratio)"]
+    Eng --> A2["PayoutMismatchAnalyzer\n(card mismatch & cycling)"]
+    Eng --> A3["CollusionAndGhostRefundAnalyzer\n(no-receipt, collusion & markers)"]
+    Eng --> CM["CaseManager\n(HIGH / CRITICAL escalation)"]
+    Eng --> Bus["EventBus\n(REFUND_*)"]
+    Eng --> Store["RefundFraudStore\n(/v1/refunds/* & CLI)"]
+```
+
+- **Analyzers**: Detect `EXCESSIVE_RETURN_VELOCITY`, `HIGH_REFUND_TO_SPEND_RATIO`, `RETURN_TO_DIFFERENT_CARD`, `CROSS_ACCOUNT_RETURN_CYCLING`, `GHOST_NO_RECEIPT_REFUND`, `EMPLOYEE_REFUND_COLLUSION`, and `PRIOR_REFUND_FRAUD`.
+- **Store, EventBus, API & CLI**: `RefundFraudStore` maintains thread-safe event, assessment, hold, and confirmed-fraud marker ledgers with capacity eviction and JSON persistence; `RefundFraudDefenseEngine` escalates `HIGH`/`CRITICAL` events to `CaseManager` and emits `REFUND_EVALUATED`, `REFUND_ABUSE_DETECTED`, `REFUND_HELD`, and `REFUND_HOLD_RESOLVED`; FastAPI exposes `/v1/refunds/*` endpoints and Prometheus counters (`fraud_refund_evaluations_total`, `fraud_refund_signals_total`, `fraud_refund_holds_total`); Typer CLI exposes `refund-evaluate`, `refund-hold-resolve`, and `refund-summary`.
+
+
 ## Extension guidance
 
 
