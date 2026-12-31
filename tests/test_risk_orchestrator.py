@@ -438,3 +438,38 @@ def test_bnpl_stacking_to_synthetic_fpd_ring_cross_signal_pattern() -> None:
         ],
     )
     assert CrossSignalPattern.BNPL_STACKING_TO_SYNTHETIC_FPD_RING in fp_assessment.patterns_detected
+
+
+def test_gift_card_to_mule_cashout_ring_cross_signal_pattern() -> None:
+    orch = UnifiedRiskOrchestrator()
+    assessment = orch.evaluate_entity(
+        "acct-gc-ring-1",
+        signals=[
+            DomainRiskSignal(
+                entity_id="acct-gc-ring-1", domain=RiskDomain.GIFT_CARD_FRAUD, score=0.90
+            ),
+            DomainRiskSignal(entity_id="acct-gc-ring-1", domain=RiskDomain.MULE, score=0.80),
+        ],
+    )
+    assert CrossSignalPattern.GIFT_CARD_TO_MULE_CASHOUT_RING in assessment.patterns_detected
+    assert assessment.risk_level in {UnifiedRiskLevel.HIGH, UnifiedRiskLevel.CRITICAL}
+    restored = UnifiedRiskAssessment.from_dict(assessment.to_dict())
+    assert CrossSignalPattern.GIFT_CARD_TO_MULE_CASHOUT_RING in restored.patterns_detected
+
+    aml_assessment = orch.evaluate_entity(
+        "acct-gc-aml-2",
+        signals=[
+            DomainRiskSignal(entity_id="acct-gc-aml-2", domain="gift_card_fraud", score=0.86),
+            DomainRiskSignal(entity_id="acct-gc-aml-2", domain=RiskDomain.AML, score=0.78),
+        ],
+    )
+    assert CrossSignalPattern.GIFT_CARD_TO_MULE_CASHOUT_RING in aml_assessment.patterns_detected
+
+    ato_assessment = orch.evaluate_entity(
+        "acct-gc-ato-3",
+        signals=[
+            DomainRiskSignal(entity_id="acct-gc-ato-3", domain="gift_card_fraud", score=0.85),
+            DomainRiskSignal(entity_id="acct-gc-ato-3", domain=RiskDomain.ATO, score=0.76),
+        ],
+    )
+    assert CrossSignalPattern.GIFT_CARD_TO_MULE_CASHOUT_RING in ato_assessment.patterns_detected
