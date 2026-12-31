@@ -101,6 +101,8 @@ class BridgePolicy:
     auto_freeze_promo_wallets: bool = True
     auto_forward_bnpl_signals: bool = True
     auto_hold_bnpl_plans: bool = True
+    auto_forward_gift_card_signals: bool = True
+    auto_freeze_gift_cards: bool = True
     min_soar_risk_level: UnifiedRiskLevel | str = UnifiedRiskLevel.HIGH
     cooldown_seconds: int = 300
 
@@ -123,6 +125,8 @@ class BridgePolicy:
             "auto_freeze_promo_wallets": self.auto_freeze_promo_wallets,
             "auto_forward_bnpl_signals": self.auto_forward_bnpl_signals,
             "auto_hold_bnpl_plans": self.auto_hold_bnpl_plans,
+            "auto_forward_gift_card_signals": self.auto_forward_gift_card_signals,
+            "auto_freeze_gift_cards": self.auto_freeze_gift_cards,
             "min_soar_risk_level": UnifiedRiskLevel(self.min_soar_risk_level).value,
             "cooldown_seconds": self.cooldown_seconds,
         }
@@ -150,6 +154,10 @@ class BridgePolicy:
             auto_freeze_promo_wallets=bool(payload.get("auto_freeze_promo_wallets", True)),
             auto_forward_bnpl_signals=bool(payload.get("auto_forward_bnpl_signals", True)),
             auto_hold_bnpl_plans=bool(payload.get("auto_hold_bnpl_plans", True)),
+            auto_forward_gift_card_signals=bool(
+                payload.get("auto_forward_gift_card_signals", True)
+            ),
+            auto_freeze_gift_cards=bool(payload.get("auto_freeze_gift_cards", True)),
             min_soar_risk_level=UnifiedRiskLevel(
                 str(payload.get("min_soar_risk_level", "high")).lower()
             ),
