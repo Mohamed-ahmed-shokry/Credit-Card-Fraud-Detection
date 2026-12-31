@@ -1192,6 +1192,24 @@ flowchart LR
 - **Store, EventBus, API & CLI**: `GiftCardFraudStore` maintains thread-safe event, assessment, freeze, and confirmed-fraud marker ledgers with capacity eviction and JSON persistence; `GiftCardFraudDefenseEngine` escalates `HIGH`/`CRITICAL` events to `CaseManager` and emits `GIFT_CARD_EVALUATED`, `GIFT_CARD_ABUSE_DETECTED`, `GIFT_CARD_FROZEN`, and `GIFT_CARD_FREEZE_RESOLVED`; FastAPI exposes `/v1/gift-cards/*` endpoints and Prometheus counters (`fraud_gift_card_evaluations_total`, `fraud_gift_card_signals_total`, `fraud_gift_card_freezes_total`); Typer CLI exposes `gift-card-evaluate`, `gift-card-freeze-resolve`, and `gift-card-summary`.
 
 
+## Gift Card & Stored-Value ↔ Mule / AML & SOAR Bridge Correlation (Phase 66)
+
+Phase 66 connects `GiftCardFraudDefenseEngine` directly into `UnifiedRiskOrchestrator` and `CrossEngineAutomationBridge` over `EventBus` (mirroring Phases 58, 60, 62, and 64):
+
+```mermaid
+flowchart LR
+    GC["GiftCardFraudDefenseEngine"] -->|"GIFT_CARD_ABUSE_DETECTED /\nGIFT_CARD_FROZEN"| Bridge["CrossEngineAutomationBridge\n(Cooldown & Zero-Recursion Guard)"]
+    Bridge -->|"RiskDomain.GIFT_CARD_FRAUD +\nRiskDomain.MULE"| Orch["UnifiedRiskOrchestrator\n(GIFT_CARD_TO_MULE_CASHOUT_RING)"]
+    Bridge -->|"Protective Card Freeze"| Store["GiftCardFraudStore"]
+    Orch -->|"HIGH / CRITICAL"| SOAR["SoarEngine\n(Containment Playbooks)"]
+    Bridge --> API["POST /v1/automation/correlate-gift-card\nfraud_automation_bridge_gift_card_correlations_total"]
+    Bridge --> CLI["automation-correlate-gift-card\nautomation-summary"]
+```
+
+- **Orchestrator**: Adds `RiskDomain.GIFT_CARD_FRAUD` (weight `1.10`) and `CrossSignalPattern.GIFT_CARD_TO_MULE_CASHOUT_RING` (`gift_card_fraud >= thr` combined with elevated `mule`, `aml`, or `ato`).
+- **Automation Bridge**: Adds `BridgeRuleAction.CORRELATE_GIFT_CARD_CASHOUT_RING`, `BridgePolicy.auto_forward_gift_card_signals` / `auto_freeze_gift_cards`, `gift_card_correlations_count` summary tracking, `gift_card_engine` wiring, EventBus subscriptions (total `14`), and `correlate_gift_card_incident(...)`.
+
+
 ## Extension guidance
 
 
