@@ -775,6 +775,11 @@ class CrossEngineAutomationBridge:
                 EventType.BNPL_PLAN_HELD,
             }:
                 return self._handle_bnpl_event(event, reference_time=now)
+            if event.event_type in {
+                EventType.GIFT_CARD_ABUSE_DETECTED,
+                EventType.GIFT_CARD_FROZEN,
+            }:
+                return self._handle_gift_card_event(event, reference_time=now)
             return None
 
     def _handle_app_scam_event(
@@ -1589,6 +1594,222 @@ class CrossEngineAutomationBridge:
                         "merchant_id": merchant_id,
                         "principal_amount": float(principal_amount),
                         "plan_hold_id": plan_hold_id,
+                        "patterns_detected": [p.value for p in patterns],
+                    },
+                )
+                self.store.save_dispatch(record)
+                self._emit_bridge_event(record)
+                return record
+            finally:
+                self._reentrancy_depth -= 1
+
+    def _handle_gift_card_event(
+        self,
+        event: FraudDomainEvent,
+        *,
+        reference_time: datetime,
+    ) -> BridgeDispatchRecord | None:
+        account_id = str(event.payload.get("account_id", "")).strip()
+        if not account_id:
+            return None
+        card_id = str(event.payload.get("card_id", "") or "unknown")
+        merchant_id = str(event.payload.get("merchant_id", "") or "unknown")
+        raw_amount = event.payload.get("amount", 0.0)
+        amount = float(raw_amount) if isinstance(raw_amount, (int, float)) else 0.0
+        raw_score = event.payload.get("risk_score")
+        risk_score = float(raw_score) if isinstance(raw_score, (int, float)) else 0.88
+        return self.correlate_gift_card_incident(
+            account_id=account_id,
+            card_id=card_id,
+            merchant_id=merchant_id,
+            amount=amount,
+            risk_score=risk_score,
+            tenant_id=event.tenant_id,
+            source_event_id=event.event_id,
+            source_event_type=event.event_type.value,
+            reference_time=reference_time,
+        )
+
+    def correlate_gift_card_incident(
+        self,
+        *,
+        account_id: str,
+        card_id: str = "unknown",
+        merchant_id: str = "unknown",
+        amount: float = 0.0,
+        risk_score: float = 0.88,
+        tenant_id: str = "default",
+        source_event_id: str | None = None,
+        source_event_type: str = "manual",
+        reference_time: datetime | None = None,
+    ) -> BridgeDispatchRecord:
+        """Correlate gift-card cash-out risk with Orchestrator, card freeze, and SOAR."""
+        now = reference_time or datetime.now(UTC)
+        action = BridgeRuleAction.CORRELATE_GIFT_CARD_CASHOUT_RING
+        with self._lock:
+            if not self.policy.enabled:
+                skipped = BridgeDispatchRecord(
+                    entity_id=account_id,
+                    tenant_id=tenant_id,
+                    action=action,
+                    status=BridgeDispatchStatus.SKIPPED_DISABLED,
+                    source_event_id=source_event_id,
+                    source_event_type=source_event_type,
+                    detail="Automation bridge is currently paused/disabled",
+                    dispatched_at=now.isoformat(),
+                )
+                self.store.save_dispatch(skipped)
+                self._emit_bridge_event(skipped)
+                return skipped
+
+            if self.store.is_in_cooldown(
+                tenant_id=tenant_id,
+                entity_id=account_id,
+                action=action,
+                cooldown_seconds=self.policy.cooldown_seconds,
+                reference_time=now,
+            ):
+                cooled = BridgeDispatchRecord(
+                    entity_id=account_id,
+                    tenant_id=tenant_id,
+                    action=action,
+                    status=BridgeDispatchStatus.SKIPPED_COOLDOWN,
+                    source_event_id=source_event_id,
+                    source_event_type=source_event_type,
+                    detail=(
+                        f"Account '{account_id}' is within "
+                        f"{self.policy.cooldown_seconds}s cooldown"
+                    ),
+                    dispatched_at=now.isoformat(),
+                )
+                self.store.save_dispatch(cooled)
+                self._emit_bridge_event(cooled)
+                return cooled
+
+            self._reentrancy_depth += 1
+            try:
+                orch_sig_id: str | None = None
+                freeze_id: str | None = None
+                patterns: list[CrossSignalPattern] = []
+                soar_exec_id: str | None = None
+                effective_score = max(0.0, min(1.0, float(risk_score)))
+
+                if self.policy.auto_forward_gift_card_signals and self.orchestrator is not None:
+                    gc_sig = DomainRiskSignal(
+                        entity_id=account_id,
+                        domain=RiskDomain.GIFT_CARD_FRAUD,
+                        score=effective_score,
+                        tenant_id=tenant_id,
+                        reason_codes=[f"gift_card_fraud:{merchant_id}"],
+                        metadata={
+                            "card_id": card_id,
+                            "merchant_id": merchant_id,
+                            "amount": float(amount),
+                        },
+                    )
+                    self.orchestrator.ingest_signal(gc_sig)
+                    orch_sig_id = gc_sig.signal_id
+                    mule_sig = DomainRiskSignal(
+                        entity_id=account_id,
+                        domain=RiskDomain.MULE,
+                        score=round(effective_score * 0.85, 4),
+                        tenant_id=tenant_id,
+                        reason_codes=["gift_card_mule_cashout_ring_correlation"],
+                        metadata={"card_id": card_id, "merchant_id": merchant_id},
+                    )
+                    self.orchestrator.ingest_signal(mule_sig)
+
+                if self.policy.auto_freeze_gift_cards and self.gift_card_engine is not None:
+                    existing_freezes = [
+                        item
+                        for item in self.gift_card_engine.store.list_freezes(
+                            tenant_id=tenant_id,
+                            status=GiftCardFreezeStatus.ACTIVE,
+                            limit=100,
+                        )
+                        if item.card_id == card_id or item.account_id == account_id
+                    ]
+                    if existing_freezes:
+                        freeze_id = existing_freezes[0].freeze_id
+                    else:
+                        freeze = GiftCardFreezeRecord(
+                            account_id=account_id,
+                            card_id=card_id,
+                            merchant_id=merchant_id,
+                            event_id=source_event_id or f"ab_{uuid4().hex[:12]}",
+                            amount=max(0.0, float(amount)),
+                            reason=(
+                                f"Bridge protective freeze for gift-card cash-out risk "
+                                f"(card={card_id}, merchant={merchant_id}, "
+                                f"score={effective_score:.2f})"
+                            ),
+                            tenant_id=tenant_id,
+                        )
+                        self.gift_card_engine.store.record_freeze(freeze)
+                        freeze_id = freeze.freeze_id
+
+                risk_level = (
+                    UnifiedRiskLevel.CRITICAL if effective_score >= 0.85 else UnifiedRiskLevel.HIGH
+                )
+                if self.orchestrator is not None and self.policy.auto_forward_gift_card_signals:
+                    unified = self.orchestrator.evaluate_entity(
+                        account_id,
+                        tenant_id=tenant_id,
+                        reference_time=now,
+                    )
+                    patterns = list(unified.patterns_detected)
+                    effective_score = max(effective_score, unified.composite_score)
+                    risk_level = unified.risk_level
+
+                min_rank = _RISK_ORDER[UnifiedRiskLevel(self.policy.min_soar_risk_level)]
+                if (
+                    self.policy.auto_trigger_soar
+                    and self.soar_engine is not None
+                    and _RISK_ORDER[risk_level] >= min_rank
+                ):
+                    soar_assessment = UnifiedRiskAssessment(
+                        assessment_id=source_event_id or f"ora_{uuid4().hex[:12]}",
+                        entity_id=account_id,
+                        tenant_id=tenant_id,
+                        composite_score=effective_score,
+                        risk_level=risk_level,
+                        action=OrchestratorAction.BLOCK_AND_ESCALATE,
+                        patterns_detected=patterns
+                        or [CrossSignalPattern.GIFT_CARD_TO_MULE_CASHOUT_RING],
+                    )
+                    soar_rec = self.soar_engine.execute_for_assessment(
+                        soar_assessment,
+                        reference_time=now,
+                    )
+                    soar_exec_id = soar_rec.execution_id
+
+                self.store.record_cooldown(
+                    tenant_id=tenant_id,
+                    entity_id=account_id,
+                    action=action,
+                    reference_time=now,
+                )
+                record = BridgeDispatchRecord(
+                    entity_id=account_id,
+                    tenant_id=tenant_id,
+                    action=action,
+                    status=BridgeDispatchStatus.EXECUTED,
+                    source_event_id=source_event_id,
+                    source_event_type=source_event_type,
+                    soar_execution_id=soar_exec_id,
+                    orchestrator_signal_id=orch_sig_id,
+                    detail=(
+                        f"Gift-card cash-out (card={card_id}, merchant={merchant_id}) correlated "
+                        f"to account '{account_id}': SOAR={soar_exec_id or 'none'}, "
+                        f"freeze={freeze_id or 'none'}"
+                    ),
+                    dispatched_at=now.isoformat(),
+                    metadata={
+                        "account_id": account_id,
+                        "card_id": card_id,
+                        "merchant_id": merchant_id,
+                        "amount": float(amount),
+                        "freeze_id": freeze_id,
                         "patterns_detected": [p.value for p in patterns],
                     },
                 )
