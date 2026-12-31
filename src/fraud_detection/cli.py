@@ -11946,6 +11946,7 @@ def _load_automation_state(
                 card_testing_engine=card_testing,
                 promo_abuse_engine=PromoAbuseDefenseEngine(),
                 bnpl_engine=BnplFraudDefenseEngine(),
+                gift_card_engine=GiftCardFraudDefenseEngine(),
             ),
             store,
         )
@@ -11966,6 +11967,7 @@ def _load_automation_state(
             card_testing_engine=card_testing,
             promo_abuse_engine=PromoAbuseDefenseEngine(),
             bnpl_engine=BnplFraudDefenseEngine(),
+            gift_card_engine=GiftCardFraudDefenseEngine(),
         ),
         store,
     )
