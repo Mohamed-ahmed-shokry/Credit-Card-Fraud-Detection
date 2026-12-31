@@ -33,13 +33,13 @@ from fraud_detection.card_testing import (
     CardTestingDefenseEngine,
 )
 from fraud_detection.cases import CaseManager
+from fraud_detection.events import EventBus, EventType, FraudDomainEvent
 from fraud_detection.gift_card_fraud import (
     GiftCardActionType,
     GiftCardEvent,
     GiftCardFraudDefenseEngine,
     GiftCardType,
 )
-from fraud_detection.events import EventBus, EventType, FraudDomainEvent
 from fraud_detection.mule_detection import MuleDetectionEngine
 from fraud_detection.promo_abuse import (
     LoyaltyWalletFreeze,
