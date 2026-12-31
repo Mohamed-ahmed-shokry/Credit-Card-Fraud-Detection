@@ -10401,6 +10401,17 @@ def create_app(
             )
             if bnpl_corr_c is not None:
                 bnpl_corr_c.labels(tenant_id=record.tenant_id).inc()
+        if (
+            BridgeRuleAction(record.action) is BridgeRuleAction.CORRELATE_GIFT_CARD_CASHOUT_RING
+            and BridgeDispatchStatus(record.status) is BridgeDispatchStatus.EXECUTED
+        ):
+            gc_corr_c = getattr(
+                request.app.state,
+                "automation_bridge_gift_card_correlations_counter",
+                None,
+            )
+            if gc_corr_c is not None:
+                gc_corr_c.labels(tenant_id=record.tenant_id).inc()
 
     @application.get(
         "/v1/automation/status",
@@ -10594,6 +10605,37 @@ def create_app(
             risk_score=payload.risk_score,
             tenant_id=payload.tenant_id,
             source_event_type="api.manual_bnpl_correlation",
+        )
+        _record_automation_metrics(request, record)
+        return _automation_dispatch_to_response(record)
+
+    @application.post(
+        "/v1/automation/correlate-gift-card",
+        response_model=AutomationDispatchResponse,
+        responses={500: {"description": "Automation bridge not initialized."}},
+        tags=["automation_bridge"],
+    )
+    async def automation_correlate_gift_card_endpoint(
+        payload: AutomationGiftCardCorrelateRequest,
+        request: Request,
+    ) -> AutomationDispatchResponse | JSONResponse:
+        """Correlate gift-card cash-out risk with card freeze, Orchestrator, and SOAR."""
+        bridge: CrossEngineAutomationBridge | None = getattr(
+            request.app.state, "automation_bridge", None
+        )
+        if bridge is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Automation bridge not initialized."},
+            )
+        record = bridge.correlate_gift_card_incident(
+            account_id=payload.account_id,
+            card_id=payload.card_id,
+            merchant_id=payload.merchant_id,
+            amount=payload.amount,
+            risk_score=payload.risk_score,
+            tenant_id=payload.tenant_id,
+            source_event_type="api.manual_gift_card_correlation",
         )
         _record_automation_metrics(request, record)
         return _automation_dispatch_to_response(record)
