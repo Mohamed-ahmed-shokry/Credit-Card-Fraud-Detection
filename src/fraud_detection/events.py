@@ -155,6 +155,10 @@ class EventType(StrEnum):
     GIFT_CARD_ABUSE_DETECTED = "fraud.gift_card.abuse_detected"
     GIFT_CARD_FROZEN = "fraud.gift_card.frozen"
     GIFT_CARD_FREEZE_RESOLVED = "fraud.gift_card.freeze_resolved"
+    REFUND_EVALUATED = "fraud.refund.evaluated"
+    REFUND_ABUSE_DETECTED = "fraud.refund.abuse_detected"
+    REFUND_HELD = "fraud.refund.held"
+    REFUND_HOLD_RESOLVED = "fraud.refund.hold_resolved"
 
 
 class EventDeliveryStatus(StrEnum):
