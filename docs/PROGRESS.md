@@ -10,7 +10,7 @@
 - [x] Task 2: Add `RiskDomain.GIFT_CARD_FRAUD` and `CrossSignalPattern.GIFT_CARD_TO_MULE_CASHOUT_RING` in `src/fraud_detection/risk_orchestrator.py` + unit tests in `tests/test_risk_orchestrator.py`.
 - [x] Task 3: Extend `BridgeRuleAction`, `BridgePolicy`, `AutomationBridgeStore`, and `CrossEngineAutomationBridge` in `src/fraud_detection/automation_bridge.py` for Gift Card ↔ Orchestrator ↔ SOAR correlation + unit tests in `tests/test_automation_bridge.py`.
 - [x] Task 4: Wire `gift_card_engine` into `CrossEngineAutomationBridge`, add `POST /v1/automation/correlate-gift-card`, policy flags, and Prometheus counter in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
-- [ ] Task 5: Add `automation-correlate-gift-card` CLI command and `automation-summary` correlation output in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
+- [x] Task 5: Add `automation-correlate-gift-card` CLI command and `automation-summary` correlation output in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
 - [ ] Task 6: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`) and verify Completion Gate with 100% Green CI.
 
 ## Acceptance Criteria Status
@@ -19,7 +19,7 @@
 | AC-1 (Orchestrator Domain & Pattern) | PASSED | `RiskDomain.GIFT_CARD_FRAUD` and `CrossSignalPattern.GIFT_CARD_TO_MULE_CASHOUT_RING` verified in `tests/test_risk_orchestrator.py` (`12 passed`) |
 | AC-2 (Automation Bridge Correlation & EventBus) | PASSED | `CrossEngineAutomationBridge` gift-card correlation, freeze reuse/creation, cooldown, disabled, and EventBus auto-correlation verified in `tests/test_automation_bridge.py` (`9 passed`) |
 | AC-3 (REST API & Metrics) | PASSED | `POST /v1/automation/correlate-gift-card`, policy toggles, live EventBus cascade, 500 uninit branch, and `fraud_automation_bridge_gift_card_correlations_total` verified in `tests/test_api.py` (`1 passed`) |
-| AC-4 (CLI Workflows) | PENDING | — |
+| AC-4 (CLI Workflows) | PASSED | `automation-correlate-gift-card` (table/json/errors) and `automation-summary` verified in `tests/test_cli.py` (`1 passed`) |
 | AC-5 (All CI-Parity Checks & Remote CI Green) | PENDING | — |
 
 ## CI & Validation Log
