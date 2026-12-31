@@ -3776,7 +3776,7 @@ Integrate the Phase 65 `GiftCardFraudDefenseEngine` into `UnifiedRiskOrchestrato
 
 ## Phase 67 — Refund, Return & Credit-Voucher Fraud Defense Engine
 
-### Status: In Progress
+### Status: Completed
 
 ### Objective & Demonstrable Outcome
 
@@ -3833,6 +3833,9 @@ Build an in-process, zero-dependency `RefundFraudDefenseEngine` (`src/fraud_dete
 - Task 6: Wire `RefundFraudDefenseEngine` into `create_app`, add `/v1/refunds/*` REST endpoints and Prometheus counters in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
 - Task 7: Add `refund-evaluate`, `refund-hold-resolve`, and `refund-summary` CLI commands in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
 - Task 8: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`) and verify Completion Gate with 100% Green CI.
+
+### Micro-Commits
+- `108438f`..`cc32abc`: Defined Phase 67 roadmap and progress record, implemented `src/fraud_detection/refund_fraud.py` (`RefundMethod`, `RefundActionType`, `RefundSignalType`, `RefundRiskLevel`, `RefundDefenseAction`, `RefundHoldStatus`, `RefundEvent`, `RefundRiskSignal`, `RefundHoldRecord`, `RefundAssessment`, `ExcessiveReturnAnalyzer`, `PayoutMismatchAnalyzer`, `CollusionAndGhostRefundAnalyzer`, `RefundFraudStore`, `RefundFraudDefenseEngine`), registered `REFUND_EVALUATED` / `REFUND_ABUSE_DETECTED` / `REFUND_HELD` / `REFUND_HOLD_RESOLVED` in `events.py`, wired `/v1/refunds/*` REST endpoints and Prometheus counters in `api.py`, added `refund-evaluate` / `refund-hold-resolve` / `refund-summary` CLI commands in `cli.py`, added unit/API/CLI tests (`tests/test_refund_fraud.py`, `tests/test_api.py`, `tests/test_cli.py`), updated `ARCHITECTURE.md` and `README.md`, and verified full local CI (`1337 passed`, `97.35%` total branch coverage, `refund_fraud.py` at `99%`, `pip_audit` 0 vulnerabilities, `mypy` 0 issues across 46 source files).
 
 
 ## Contributing to the roadmap
