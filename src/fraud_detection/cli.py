@@ -271,6 +271,15 @@ from fraud_detection.recalibration import (
     compute_calibration_diagnostics,
     compute_calibration_drift,
 )
+from fraud_detection.refund_fraud import (
+    RefundActionType,
+    RefundDefenseAction,
+    RefundEvent,
+    RefundFraudDefenseEngine,
+    RefundFraudStore,
+    RefundMethod,
+    RefundRiskLevel,
+)
 from fraud_detection.reporting import ComplianceReportError, render_compliance_report
 from fraud_detection.retraining import (
     ChallengerSafetyVerifier,
@@ -12974,6 +12983,158 @@ def gift_card_summary(
         typer.echo("Gift-Card & Stored-Value Defense Summary:")
         typer.echo(f"  Assessments:      {summary_data['total_assessments']}")
         typer.echo(f"  Freezes:          {summary_data['total_freezes']}")
+        typer.echo(f"  Protected Amount: {summary_data['protected_amount']:.2f}")
+        for level_key, cnt in summary_data["by_risk_level"].items():
+            typer.echo(f"    {level_key:16s}: {cnt}")
+    else:
+        typer.echo(json.dumps(summary_data, indent=2))
+
+
+def _load_refund_state(
+    store_file: Path,
+) -> tuple[RefundFraudDefenseEngine, RefundFraudStore]:
+    """Load persisted RefundFraudStore or create an empty store."""
+    store = RefundFraudStore.load(store_file) if store_file.exists() else RefundFraudStore()
+    return RefundFraudDefenseEngine(store=store), store
+
+
+@app.command("refund-evaluate")
+def refund_evaluate(
+    account_id: Annotated[str, typer.Option("--account", help="Account identifier.")],
+    order_id: Annotated[str, typer.Option("--order", help="Order identifier.")],
+    merchant_id: Annotated[str, typer.Option("--merchant", help="Merchant identifier.")],
+    refund_amount: Annotated[float, typer.Option("--amount", help="Refund amount.")],
+    original_purchase_amount: Annotated[
+        float, typer.Option("--purchase-amount", help="Original purchase amount.")
+    ] = 0.0,
+    action_type: Annotated[
+        RefundActionType, typer.Option("--action", help="Refund action type.")
+    ] = RefundActionType.FULL_REFUND,
+    refund_method: Annotated[
+        RefundMethod, typer.Option("--method", help="Refund payout method.")
+    ] = RefundMethod.ORIGINAL_CARD,
+    original_card_fingerprint: Annotated[
+        str, typer.Option("--orig-card-fp", help="Original card fingerprint.")
+    ] = "",
+    payout_card_fingerprint: Annotated[
+        str, typer.Option("--payout-card-fp", help="Payout card fingerprint.")
+    ] = "",
+    receipt_verified: Annotated[
+        bool, typer.Option("--receipt-verified/--no-receipt", help="Receipt verified flag.")
+    ] = True,
+    item_returned: Annotated[
+        bool, typer.Option("--item-returned/--no-item", help="Item physically returned flag.")
+    ] = True,
+    approving_employee_id: Annotated[
+        str, typer.Option("--employee", help="Approving employee identifier.")
+    ] = "",
+    device_id: Annotated[str, typer.Option("--device", help="Device identifier.")] = "",
+    ip_address: Annotated[str, typer.Option("--ip", help="Client IP address.")] = "",
+    days_since_purchase: Annotated[
+        float, typer.Option("--days-since-purchase", help="Days elapsed since purchase.")
+    ] = 0.0,
+    prior_fraud: Annotated[
+        bool, typer.Option("--prior-fraud", help="Flag entity as prior confirmed fraud.")
+    ] = False,
+    tenant_id: Annotated[
+        str, typer.Option("--tenant", "-t", help="Tenant identifier.")
+    ] = "default",
+    store_file: Annotated[
+        Path,
+        typer.Option("--store-file", "-s", help="Path to refund fraud state JSON file."),
+    ] = Path("refund_fraud_store.json"),
+    output_format: Annotated[
+        str, typer.Option("--format", "-f", help="Output format (table or json).")
+    ] = "table",
+) -> None:
+    """Evaluate a refund, return, or credit-voucher event for abuse and collusion."""
+    engine, store = _load_refund_state(store_file)
+    try:
+        event = RefundEvent(
+            account_id=account_id,
+            order_id=order_id,
+            merchant_id=merchant_id,
+            refund_amount=refund_amount,
+            original_purchase_amount=original_purchase_amount,
+            action_type=action_type,
+            refund_method=refund_method,
+            original_card_fingerprint=original_card_fingerprint,
+            payout_card_fingerprint=payout_card_fingerprint,
+            receipt_verified=receipt_verified,
+            item_returned=item_returned,
+            approving_employee_id=approving_employee_id,
+            device_id=device_id,
+            ip_address=ip_address,
+            days_since_purchase=days_since_purchase,
+            prior_fraud_flag=prior_fraud,
+            tenant_id=tenant_id,
+        )
+    except ValueError as exc:
+        _abort(str(exc))
+    assessment = engine.evaluate_event(event)
+    store.save(store_file)
+    if output_format.lower() == "table":
+        typer.echo(f"Refund Assessment {assessment.assessment_id}:")
+        typer.echo(f"  Risk Score: {assessment.risk_score:.4f}")
+        typer.echo(f"  Risk Level: {RefundRiskLevel(assessment.risk_level).value}")
+        typer.echo(f"  Action:     {RefundDefenseAction(assessment.defense_action).value}")
+        if assessment.hold_id:
+            typer.echo(f"  Hold ID:    {assessment.hold_id}")
+    else:
+        typer.echo(json.dumps(assessment.to_dict(), indent=2))
+
+
+@app.command("refund-hold-resolve")
+def refund_hold_resolve(
+    hold_id: Annotated[str, typer.Option("--hold-id", help="Refund hold ID.")],
+    outcome: Annotated[
+        str,
+        typer.Option("--outcome", help="Resolution outcome (released or confirmed_fraud_denied)."),
+    ],
+    note: Annotated[str, typer.Option("--note", help="Audit note.")] = "",
+    store_file: Annotated[
+        Path,
+        typer.Option("--store-file", "-s", help="Path to refund fraud state JSON file."),
+    ] = Path("refund_fraud_store.json"),
+    output_format: Annotated[
+        str, typer.Option("--format", "-f", help="Output format (table or json).")
+    ] = "table",
+) -> None:
+    """Resolve an active refund payout hold."""
+    engine, store = _load_refund_state(store_file)
+    try:
+        hold = engine.resolve_hold(hold_id, outcome=outcome, note=note)
+    except (KeyError, ValueError) as exc:
+        _abort(str(exc))
+    store.save(store_file)
+    if output_format.lower() == "table":
+        typer.echo(f"Refund Hold {hold.hold_id}: {hold.status}")
+        if hold.resolution_note:
+            typer.echo(f"  Note: {hold.resolution_note}")
+    else:
+        typer.echo(json.dumps(hold.to_dict(), indent=2))
+
+
+@app.command("refund-summary")
+def refund_summary(
+    tenant_id: Annotated[
+        str | None, typer.Option("--tenant", "-t", help="Optional tenant filter.")
+    ] = None,
+    store_file: Annotated[
+        Path,
+        typer.Option("--store-file", "-s", help="Path to refund fraud state JSON file."),
+    ] = Path("refund_fraud_store.json"),
+    output_format: Annotated[
+        str, typer.Option("--format", "-f", help="Output format (table or json).")
+    ] = "table",
+) -> None:
+    """Display summary metrics of refund fraud evaluations and payout holds."""
+    _, store = _load_refund_state(store_file)
+    summary_data = store.summary(tenant_id=tenant_id)
+    if output_format.lower() == "table":
+        typer.echo("Refund & Return Fraud Defense Summary:")
+        typer.echo(f"  Assessments:      {summary_data['total_assessments']}")
+        typer.echo(f"  Holds:            {summary_data['total_holds']}")
         typer.echo(f"  Protected Amount: {summary_data['protected_amount']:.2f}")
         for level_key, cnt in summary_data["by_risk_level"].items():
             typer.echo(f"    {level_key:16s}: {cnt}")
