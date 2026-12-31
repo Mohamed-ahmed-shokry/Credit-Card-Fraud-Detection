@@ -2833,6 +2833,8 @@ class AutomationPolicyRequest(BaseModel):
     auto_freeze_promo_wallets: bool = True
     auto_forward_bnpl_signals: bool = True
     auto_hold_bnpl_plans: bool = True
+    auto_forward_gift_card_signals: bool = True
+    auto_freeze_gift_cards: bool = True
     min_soar_risk_level: UnifiedRiskLevel = UnifiedRiskLevel.HIGH
     cooldown_seconds: int = Field(default=300, ge=0)
 
@@ -2846,6 +2848,19 @@ class AutomationBnplCorrelateRequest(BaseModel):
     merchant_id: str = Field(default="unknown", min_length=1)
     principal_amount: float = Field(default=0.0, ge=0.0)
     risk_score: float = Field(default=0.87, ge=0.0, le=1.0)
+    tenant_id: str = Field(default="default", min_length=1)
+
+
+class AutomationGiftCardCorrelateRequest(BaseModel):
+    """Request payload for manually correlating gift-card cash-out risk with Orchestrator/SOAR."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    account_id: str = Field(..., min_length=1)
+    card_id: str = Field(default="unknown", min_length=1)
+    merchant_id: str = Field(default="unknown", min_length=1)
+    amount: float = Field(default=0.0, ge=0.0)
+    risk_score: float = Field(default=0.88, ge=0.0, le=1.0)
     tenant_id: str = Field(default="default", min_length=1)
 
 
