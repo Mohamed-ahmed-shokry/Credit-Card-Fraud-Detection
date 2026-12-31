@@ -10,11 +10,17 @@ streams domain lifecycle events to ``EventBus``.
 
 from __future__ import annotations
 
+import json
+import threading
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
+
+from fraud_detection.cases import CaseManager, CasePriority
+from fraud_detection.events import EventBus, EventType, FraudDomainEvent
 
 
 def _utc_now_iso() -> str:
@@ -349,9 +355,7 @@ class RefundAssessment:
             refund_amount=float(payload.get("refund_amount", 0.0)),
             risk_score=float(payload.get("risk_score", 0.0)),
             risk_level=RefundRiskLevel(str(payload.get("risk_level", "low")).lower()),
-            defense_action=RefundDefenseAction(
-                str(payload.get("defense_action", "allow")).lower()
-            ),
+            defense_action=RefundDefenseAction(str(payload.get("defense_action", "allow")).lower()),
             signals=[RefundRiskSignal.from_dict(s) for s in payload.get("signals", [])],
             hold_id=str(payload["hold_id"]) if payload.get("hold_id") is not None else None,
             case_id=str(payload["case_id"]) if payload.get("case_id") is not None else None,
@@ -359,3 +363,623 @@ class RefundAssessment:
             timestamp=str(payload.get("timestamp", _utc_now_iso())),
             metadata=dict(payload.get("metadata", {})),
         )
+
+
+class ExcessiveReturnAnalyzer:
+    """Detects excessive return velocity (wardrobing) and high refund-to-spend ratios."""
+
+    def __init__(
+        self,
+        *,
+        window_days: float = 30.0,
+        return_count_threshold: int = 4,
+        refund_ratio_threshold: float = 0.75,
+        min_spend_for_ratio: float = 100.0,
+    ) -> None:
+        self.window_days = float(window_days)
+        self.return_count_threshold = int(return_count_threshold)
+        self.refund_ratio_threshold = float(refund_ratio_threshold)
+        self.min_spend_for_ratio = float(min_spend_for_ratio)
+
+    def analyze(
+        self,
+        event: RefundEvent,
+        history: list[RefundEvent],
+        *,
+        reference_time: datetime | None = None,
+    ) -> list[RefundRiskSignal]:
+        now = reference_time or _parse_iso(event.timestamp)
+        cutoff = now - timedelta(days=self.window_days)
+        acct_events = [
+            ev
+            for ev in history
+            if ev.account_id == event.account_id and _parse_iso(ev.timestamp) >= cutoff
+        ]
+        signals: list[RefundRiskSignal] = []
+
+        total_returns = len(acct_events) + 1
+        if total_returns >= self.return_count_threshold:
+            severity = _clamp(
+                0.45 + 0.1 * (total_returns - self.return_count_threshold),
+                0.45,
+                0.85,
+            )
+            signals.append(
+                RefundRiskSignal(
+                    signal_type=RefundSignalType.EXCESSIVE_RETURN_VELOCITY,
+                    severity=severity,
+                    detail=(
+                        f"Account {event.account_id} submitted {total_returns} returns "
+                        f"within {int(self.window_days)}d"
+                    ),
+                    evidence={
+                        "return_count": total_returns,
+                        "window_days": self.window_days,
+                    },
+                )
+            )
+
+        total_refunds = sum(ev.refund_amount for ev in acct_events) + event.refund_amount
+        total_spend = (
+            sum(max(ev.original_purchase_amount, ev.refund_amount) for ev in acct_events)
+            + event.original_purchase_amount
+        )
+        if total_spend >= self.min_spend_for_ratio and total_spend > 0.0:
+            ratio = total_refunds / total_spend
+            if ratio >= self.refund_ratio_threshold:
+                severity = _clamp(0.4 + (ratio - self.refund_ratio_threshold) * 1.2, 0.4, 0.85)
+                signals.append(
+                    RefundRiskSignal(
+                        signal_type=RefundSignalType.HIGH_REFUND_TO_SPEND_RATIO,
+                        severity=severity,
+                        detail=(
+                            f"Refund-to-spend ratio {ratio:.2f} exceeds threshold "
+                            f"{self.refund_ratio_threshold:.2f}"
+                        ),
+                        evidence={
+                            "refund_ratio": round(ratio, 4),
+                            "total_refunds": round(total_refunds, 2),
+                            "total_spend": round(total_spend, 2),
+                        },
+                    )
+                )
+        return signals
+
+
+class PayoutMismatchAnalyzer:
+    """Detects return-to-different-card payouts and cross-account return cycling."""
+
+    def __init__(
+        self,
+        *,
+        window_days: float = 14.0,
+        shared_entity_account_threshold: int = 3,
+    ) -> None:
+        self.window_days = float(window_days)
+        self.shared_entity_account_threshold = int(shared_entity_account_threshold)
+
+    def analyze(
+        self,
+        event: RefundEvent,
+        history: list[RefundEvent],
+        *,
+        reference_time: datetime | None = None,
+    ) -> list[RefundRiskSignal]:
+        now = reference_time or _parse_iso(event.timestamp)
+        cutoff = now - timedelta(days=self.window_days)
+        recent = [ev for ev in history if _parse_iso(ev.timestamp) >= cutoff]
+        signals: list[RefundRiskSignal] = []
+
+        method = RefundMethod(event.refund_method)
+        card_mismatch = (
+            bool(event.original_card_fingerprint)
+            and bool(event.payout_card_fingerprint)
+            and event.original_card_fingerprint != event.payout_card_fingerprint
+        )
+        if method is RefundMethod.DIFFERENT_CARD or card_mismatch:
+            signals.append(
+                RefundRiskSignal(
+                    signal_type=RefundSignalType.RETURN_TO_DIFFERENT_CARD,
+                    severity=0.72,
+                    detail=(
+                        f"Refund for order {event.order_id} directed to a different "
+                        "payment instrument than the original purchase"
+                    ),
+                    evidence={
+                        "refund_method": method.value,
+                        "card_mismatch": card_mismatch,
+                    },
+                )
+            )
+
+        linked_accounts: set[str] = {event.account_id}
+        if event.device_id:
+            linked_accounts.update(
+                ev.account_id for ev in recent if ev.device_id == event.device_id
+            )
+        if event.ip_address:
+            linked_accounts.update(
+                ev.account_id for ev in recent if ev.ip_address == event.ip_address
+            )
+        if event.payout_card_fingerprint:
+            linked_accounts.update(
+                ev.account_id
+                for ev in recent
+                if ev.payout_card_fingerprint == event.payout_card_fingerprint
+            )
+        if len(linked_accounts) >= self.shared_entity_account_threshold:
+            severity = _clamp(
+                0.55 + 0.08 * (len(linked_accounts) - self.shared_entity_account_threshold),
+                0.55,
+                0.9,
+            )
+            signals.append(
+                RefundRiskSignal(
+                    signal_type=RefundSignalType.CROSS_ACCOUNT_RETURN_CYCLING,
+                    severity=severity,
+                    detail=(
+                        f"{len(linked_accounts)} accounts share refund device, IP, "
+                        f"or payout card within {int(self.window_days)}d"
+                    ),
+                    evidence={"linked_accounts_count": len(linked_accounts)},
+                )
+            )
+        return signals
+
+
+class CollusionAndGhostRefundAnalyzer:
+    """Detects ghost/no-receipt refunds, employee collusion, and prior fraud markers."""
+
+    def __init__(
+        self,
+        *,
+        window_days: float = 14.0,
+        ghost_amount_threshold: float = 75.0,
+        employee_refund_count_threshold: int = 3,
+    ) -> None:
+        self.window_days = float(window_days)
+        self.ghost_amount_threshold = float(ghost_amount_threshold)
+        self.employee_refund_count_threshold = int(employee_refund_count_threshold)
+
+    def analyze(
+        self,
+        event: RefundEvent,
+        history: list[RefundEvent],
+        *,
+        fraud_identifiers: set[str] | None = None,
+        reference_time: datetime | None = None,
+    ) -> list[RefundRiskSignal]:
+        now = reference_time or _parse_iso(event.timestamp)
+        cutoff = now - timedelta(days=self.window_days)
+        recent = [ev for ev in history if _parse_iso(ev.timestamp) >= cutoff]
+        markers = fraud_identifiers or set()
+        signals: list[RefundRiskSignal] = []
+
+        if (
+            not event.receipt_verified or not event.item_returned
+        ) and event.refund_amount >= self.ghost_amount_threshold:
+            method = RefundMethod(event.refund_method)
+            boost = (
+                0.15 if method in {RefundMethod.CASH_VOUCHER, RefundMethod.STORE_CREDIT} else 0.0
+            )
+            severity = _clamp(
+                (0.75 if (not event.receipt_verified and not event.item_returned) else 0.55)
+                + boost,
+                0.55,
+                0.92,
+            )
+            signals.append(
+                RefundRiskSignal(
+                    signal_type=RefundSignalType.GHOST_NO_RECEIPT_REFUND,
+                    severity=severity,
+                    detail=(
+                        f"High-value refund (${event.refund_amount:.2f}) lacks "
+                        f"verified receipt={event.receipt_verified} / "
+                        f"returned item={event.item_returned}"
+                    ),
+                    evidence={
+                        "receipt_verified": event.receipt_verified,
+                        "item_returned": event.item_returned,
+                        "refund_amount": event.refund_amount,
+                    },
+                )
+            )
+
+        if event.approving_employee_id:
+            pair_count = (
+                sum(
+                    1
+                    for ev in recent
+                    if ev.approving_employee_id == event.approving_employee_id
+                    and ev.account_id == event.account_id
+                )
+                + 1
+            )
+            if pair_count >= self.employee_refund_count_threshold:
+                severity = _clamp(
+                    0.65 + 0.08 * (pair_count - self.employee_refund_count_threshold),
+                    0.65,
+                    0.95,
+                )
+                signals.append(
+                    RefundRiskSignal(
+                        signal_type=RefundSignalType.EMPLOYEE_REFUND_COLLUSION,
+                        severity=severity,
+                        detail=(
+                            f"Employee {event.approving_employee_id} approved "
+                            f"{pair_count} refunds for account {event.account_id} "
+                            f"within {int(self.window_days)}d"
+                        ),
+                        evidence={
+                            "approving_employee_id": event.approving_employee_id,
+                            "pair_count": pair_count,
+                        },
+                    )
+                )
+
+        if (
+            event.prior_fraud_flag
+            or event.account_id in markers
+            or (event.payout_card_fingerprint and event.payout_card_fingerprint in markers)
+            or (event.approving_employee_id and event.approving_employee_id in markers)
+        ):
+            signals.append(
+                RefundRiskSignal(
+                    signal_type=RefundSignalType.PRIOR_REFUND_FRAUD,
+                    severity=0.95,
+                    detail="Entity matches a confirmed prior refund fraud marker",
+                    evidence={
+                        "prior_fraud_flag": event.prior_fraud_flag,
+                        "account_marked": event.account_id in markers,
+                    },
+                )
+            )
+        return signals
+
+
+class RefundFraudStore:
+    """Thread-safe bounded in-memory store with JSON persistence for refund fraud defense."""
+
+    def __init__(self, *, max_records: int = 5000) -> None:
+        self.max_records = max(10, int(max_records))
+        self._lock = threading.RLock()
+        self._events: list[RefundEvent] = []
+        self._assessments: dict[str, RefundAssessment] = {}
+        self._assessment_order: list[str] = []
+        self._holds: dict[str, RefundHoldRecord] = {}
+        self._hold_order: list[str] = []
+        self._fraud_identifiers: set[str] = set()
+
+    def record_event(self, event: RefundEvent) -> None:
+        with self._lock:
+            self._events.append(event)
+            if len(self._events) > self.max_records:
+                self._events = self._events[-self.max_records :]
+
+    def recent_events(
+        self,
+        *,
+        tenant_id: str | None = None,
+        limit: int = 1000,
+    ) -> list[RefundEvent]:
+        with self._lock:
+            items = self._events
+            if tenant_id is not None:
+                items = [e for e in items if e.tenant_id == tenant_id]
+            return list(items[-max(0, int(limit)) :])
+
+    def record_assessment(self, assessment: RefundAssessment) -> None:
+        with self._lock:
+            self._assessments[assessment.assessment_id] = assessment
+            self._assessment_order.append(assessment.assessment_id)
+            while len(self._assessment_order) > self.max_records:
+                evicted = self._assessment_order.pop(0)
+                self._assessments.pop(evicted, None)
+
+    def record_hold(self, hold: RefundHoldRecord) -> None:
+        with self._lock:
+            self._holds[hold.hold_id] = hold
+            self._hold_order.append(hold.hold_id)
+            while len(self._hold_order) > self.max_records:
+                evicted = self._hold_order.pop(0)
+                self._holds.pop(evicted, None)
+
+    def get_hold(self, hold_id: str) -> RefundHoldRecord | None:
+        with self._lock:
+            return self._holds.get(hold_id)
+
+    def list_holds(
+        self,
+        *,
+        tenant_id: str | None = None,
+        status: RefundHoldStatus | str | None = None,
+        limit: int = 100,
+    ) -> list[RefundHoldRecord]:
+        target_status = RefundHoldStatus(str(status).lower()) if status else None
+        with self._lock:
+            items = [self._holds[hid] for hid in reversed(self._hold_order)]
+            if tenant_id is not None:
+                items = [item for item in items if item.tenant_id == tenant_id]
+            if target_status is not None:
+                items = [item for item in items if RefundHoldStatus(item.status) is target_status]
+            return items[: max(0, int(limit))]
+
+    def mark_fraud_identifier(self, identifier: str) -> None:
+        cleaned = identifier.strip()
+        if cleaned:
+            with self._lock:
+                self._fraud_identifiers.add(cleaned)
+
+    def fraud_identifiers(self) -> set[str]:
+        with self._lock:
+            return set(self._fraud_identifiers)
+
+    def summary(self, *, tenant_id: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            assessments = [
+                self._assessments[aid]
+                for aid in self._assessment_order
+                if tenant_id is None or self._assessments[aid].tenant_id == tenant_id
+            ]
+            holds = [
+                self._holds[hid]
+                for hid in self._hold_order
+                if tenant_id is None or self._holds[hid].tenant_id == tenant_id
+            ]
+            fraud_count = len(self._fraud_identifiers)
+        by_level = {lvl.value: 0 for lvl in RefundRiskLevel}
+        by_action = {act.value: 0 for act in RefundDefenseAction}
+        protected = 0.0
+        for item in assessments:
+            by_level[RefundRiskLevel(item.risk_level).value] += 1
+            act = RefundDefenseAction(item.defense_action)
+            by_action[act.value] += 1
+            if act in {
+                RefundDefenseAction.HOLD_REFUND,
+                RefundDefenseAction.BLOCK_AND_ESCALATE,
+            }:
+                protected += item.refund_amount
+        holds_by_status = {st.value: 0 for st in RefundHoldStatus}
+        for hold in holds:
+            holds_by_status[RefundHoldStatus(hold.status).value] += 1
+        return {
+            "total_assessments": len(assessments),
+            "total_holds": len(holds),
+            "active_holds": holds_by_status[RefundHoldStatus.ACTIVE.value],
+            "fraud_markers_count": fraud_count,
+            "protected_amount": round(protected, 2),
+            "by_risk_level": by_level,
+            "by_action": by_action,
+            "holds_by_status": holds_by_status,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "max_records": self.max_records,
+                "events": [e.to_dict() for e in self._events],
+                "assessments": [self._assessments[aid].to_dict() for aid in self._assessment_order],
+                "holds": [self._holds[hid].to_dict() for hid in self._hold_order],
+                "fraud_identifiers": sorted(self._fraud_identifiers),
+            }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> RefundFraudStore:
+        store = cls(max_records=int(payload.get("max_records", 5000)))
+        for raw_ev in payload.get("events", []):
+            store.record_event(RefundEvent.from_dict(raw_ev))
+        for raw_ass in payload.get("assessments", []):
+            store.record_assessment(RefundAssessment.from_dict(raw_ass))
+        for raw_hold in payload.get("holds", []):
+            store.record_hold(RefundHoldRecord.from_dict(raw_hold))
+        for ident in payload.get("fraud_identifiers", []):
+            store.mark_fraud_identifier(str(ident))
+        return store
+
+    def save(self, path: str | Path) -> Path:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
+        return target
+
+    @classmethod
+    def load(cls, path: str | Path) -> RefundFraudStore:
+        source = Path(path)
+        if not source.exists():
+            return cls()
+        return cls.from_dict(json.loads(source.read_text(encoding="utf-8")))
+
+
+class RefundFraudDefenseEngine:
+    """Orchestrates refund fraud detection, holds, CaseManager escalation, and EventBus."""
+
+    def __init__(
+        self,
+        *,
+        store: RefundFraudStore | None = None,
+        case_manager: CaseManager | None = None,
+        event_bus: EventBus | None = None,
+        excessive_analyzer: ExcessiveReturnAnalyzer | None = None,
+        payout_analyzer: PayoutMismatchAnalyzer | None = None,
+        collusion_analyzer: CollusionAndGhostRefundAnalyzer | None = None,
+    ) -> None:
+        self.store = store or RefundFraudStore()
+        self.case_manager = case_manager
+        self.event_bus = event_bus
+        self.excessive_analyzer = excessive_analyzer or ExcessiveReturnAnalyzer()
+        self.payout_analyzer = payout_analyzer or PayoutMismatchAnalyzer()
+        self.collusion_analyzer = collusion_analyzer or CollusionAndGhostRefundAnalyzer()
+
+    @staticmethod
+    def _combine_scores(signals: list[RefundRiskSignal]) -> float:
+        if not signals:
+            return 0.05
+        complement = 1.0
+        for sig in signals:
+            complement *= 1.0 - _clamp(sig.severity)
+        return round(_clamp(1.0 - complement), 4)
+
+    @staticmethod
+    def route_risk_and_action(
+        risk_score: float,
+        signals: list[RefundRiskSignal],
+    ) -> tuple[RefundRiskLevel, RefundDefenseAction]:
+        signal_types = {s.signal_type for s in signals}
+        if risk_score >= 0.85 or RefundSignalType.PRIOR_REFUND_FRAUD in signal_types:
+            return RefundRiskLevel.CRITICAL, RefundDefenseAction.BLOCK_AND_ESCALATE
+        if risk_score >= 0.65:
+            return RefundRiskLevel.HIGH, RefundDefenseAction.HOLD_REFUND
+        if risk_score >= 0.45:
+            return RefundRiskLevel.MEDIUM, RefundDefenseAction.MANUAL_REVIEW
+        if risk_score >= 0.25:
+            return RefundRiskLevel.MEDIUM, RefundDefenseAction.REQUIRE_RECEIPT_VERIFICATION
+        return RefundRiskLevel.LOW, RefundDefenseAction.ALLOW
+
+    def _publish(
+        self,
+        event_type: EventType,
+        *,
+        tenant_id: str,
+        payload: dict[str, Any],
+    ) -> None:
+        if self.event_bus is not None:
+            self.event_bus.publish(
+                FraudDomainEvent(
+                    event_type=event_type,
+                    tenant_id=tenant_id,
+                    payload=payload,
+                )
+            )
+
+    def evaluate_event(
+        self,
+        event: RefundEvent,
+        *,
+        reference_time: datetime | None = None,
+    ) -> RefundAssessment:
+        now = reference_time or _parse_iso(event.timestamp)
+        history = self.store.recent_events(tenant_id=event.tenant_id)
+
+        signals: list[RefundRiskSignal] = []
+        signals.extend(self.excessive_analyzer.analyze(event, history, reference_time=now))
+        signals.extend(self.payout_analyzer.analyze(event, history, reference_time=now))
+        signals.extend(
+            self.collusion_analyzer.analyze(
+                event,
+                history,
+                fraud_identifiers=self.store.fraud_identifiers(),
+                reference_time=now,
+            )
+        )
+
+        risk_score = self._combine_scores(signals)
+        risk_level, defense_action = self.route_risk_and_action(risk_score, signals)
+
+        hold_id: str | None = None
+        if defense_action in {
+            RefundDefenseAction.HOLD_REFUND,
+            RefundDefenseAction.BLOCK_AND_ESCALATE,
+        }:
+            hold = RefundHoldRecord(
+                account_id=event.account_id,
+                order_id=event.order_id,
+                merchant_id=event.merchant_id,
+                event_id=event.event_id,
+                refund_amount=event.refund_amount,
+                reason="; ".join(s.detail for s in signals) or "High refund fraud risk",
+                tenant_id=event.tenant_id,
+            )
+            self.store.record_hold(hold)
+            hold_id = hold.hold_id
+            self._publish(
+                EventType.REFUND_HELD,
+                tenant_id=event.tenant_id,
+                payload=hold.to_dict(),
+            )
+
+        case_id: str | None = None
+        if self.case_manager is not None and risk_level in {
+            RefundRiskLevel.HIGH,
+            RefundRiskLevel.CRITICAL,
+        }:
+            priority = (
+                CasePriority.CRITICAL
+                if risk_level is RefundRiskLevel.CRITICAL
+                else CasePriority.HIGH
+            )
+            case = self.case_manager.create_case(
+                transaction_id=f"rf:{event.event_id}",
+                amount=event.refund_amount,
+                fraud_score=risk_score,
+                priority=priority,
+                tenant_id=event.tenant_id,
+                metadata={
+                    "source": "refund_fraud_defense_engine",
+                    "account_id": event.account_id,
+                    "order_id": event.order_id,
+                    "merchant_id": event.merchant_id,
+                    "action_type": RefundActionType(event.action_type).value,
+                    "refund_method": RefundMethod(event.refund_method).value,
+                    "hold_id": hold_id,
+                    "signals": [RefundSignalType(s.signal_type).value for s in signals],
+                },
+            )
+            case_id = case.case_id
+
+        assessment = RefundAssessment(
+            event_id=event.event_id,
+            account_id=event.account_id,
+            order_id=event.order_id,
+            merchant_id=event.merchant_id,
+            action_type=event.action_type,
+            refund_method=event.refund_method,
+            refund_amount=event.refund_amount,
+            risk_score=risk_score,
+            risk_level=risk_level,
+            defense_action=defense_action,
+            signals=signals,
+            hold_id=hold_id,
+            case_id=case_id,
+            tenant_id=event.tenant_id,
+            metadata={"days_since_purchase": event.days_since_purchase},
+        )
+        self.store.record_event(event)
+        self.store.record_assessment(assessment)
+
+        self._publish(
+            EventType.REFUND_EVALUATED,
+            tenant_id=event.tenant_id,
+            payload=assessment.to_dict(),
+        )
+        if risk_level in {RefundRiskLevel.HIGH, RefundRiskLevel.CRITICAL}:
+            self._publish(
+                EventType.REFUND_ABUSE_DETECTED,
+                tenant_id=event.tenant_id,
+                payload=assessment.to_dict(),
+            )
+        return assessment
+
+    def resolve_hold(
+        self,
+        hold_id: str,
+        *,
+        outcome: RefundHoldStatus | str,
+        note: str = "",
+    ) -> RefundHoldRecord:
+        target = RefundHoldStatus(str(outcome).lower())
+        if target is RefundHoldStatus.ACTIVE:
+            raise ValueError("Resolution outcome must be 'released' or 'confirmed_fraud_denied'")
+        hold = self.store.get_hold(hold_id)
+        if hold is None:
+            raise KeyError(f"Refund hold '{hold_id}' not found")
+        hold.status = target
+        hold.resolved_at = _utc_now_iso()
+        hold.resolution_note = note.strip()
+        if target is RefundHoldStatus.CONFIRMED_FRAUD_DENIED:
+            self.store.mark_fraud_identifier(hold.account_id)
+        self._publish(
+            EventType.REFUND_HOLD_RESOLVED,
+            tenant_id=hold.tenant_id,
+            payload=hold.to_dict(),
+        )
+        return hold
