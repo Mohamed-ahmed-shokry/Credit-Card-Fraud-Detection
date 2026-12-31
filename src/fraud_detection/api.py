@@ -258,6 +258,18 @@ from fraud_detection.promo_abuse import (
     WalletFreezeStatus,
 )
 from fraud_detection.recalibration import BaseRecalibrator
+from fraud_detection.refund_fraud import (
+    RefundActionType,
+    RefundAssessment,
+    RefundDefenseAction,
+    RefundEvent,
+    RefundFraudDefenseEngine,
+    RefundHoldRecord,
+    RefundHoldStatus,
+    RefundMethod,
+    RefundRiskLevel,
+    RefundSignalType,
+)
 from fraud_detection.retraining import (
     ChallengerSafetyVerifier,
     ChallengerTrainer,
@@ -3389,6 +3401,103 @@ def _gift_card_freeze_to_response(freeze: GiftCardFreezeRecord) -> GiftCardFreez
     return GiftCardFreezeResponse(**freeze.to_dict())
 
 
+class RefundEvaluateRequest(BaseModel):
+    """Request payload for evaluating a refund, return, or credit-voucher event."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    account_id: str = Field(..., min_length=1)
+    order_id: str = Field(..., min_length=1)
+    merchant_id: str = Field(..., min_length=1)
+    refund_amount: float = Field(..., ge=0.0)
+    original_purchase_amount: float = Field(default=0.0, ge=0.0)
+    action_type: RefundActionType = RefundActionType.FULL_REFUND
+    refund_method: RefundMethod = RefundMethod.ORIGINAL_CARD
+    original_card_fingerprint: str = Field(default="")
+    payout_card_fingerprint: str = Field(default="")
+    receipt_verified: bool = True
+    item_returned: bool = True
+    approving_employee_id: str = Field(default="")
+    device_id: str = Field(default="")
+    ip_address: str = Field(default="")
+    days_since_purchase: float = Field(default=0.0, ge=0.0)
+    prior_fraud_flag: bool = False
+    tenant_id: str = Field(default="default")
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class RefundAssessmentResponse(BaseModel):
+    """Response payload for a refund fraud assessment."""
+
+    assessment_id: str
+    event_id: str
+    account_id: str
+    order_id: str
+    merchant_id: str
+    action_type: str
+    refund_method: str
+    refund_amount: float
+    risk_score: float
+    risk_level: str
+    defense_action: str
+    signals: list[dict[str, Any]]
+    hold_id: str | None = None
+    case_id: str | None = None
+    tenant_id: str
+    timestamp: str
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class RefundAssessmentListResponse(BaseModel):
+    """Paginated list of refund fraud assessments."""
+
+    total: int
+    assessments: list[RefundAssessmentResponse]
+
+
+class RefundHoldResponse(BaseModel):
+    """Response payload for a reversible refund hold record."""
+
+    hold_id: str
+    account_id: str
+    order_id: str
+    merchant_id: str
+    event_id: str
+    refund_amount: float
+    reason: str
+    tenant_id: str
+    status: str
+    created_at: str
+    resolved_at: str | None = None
+    resolution_note: str = ""
+
+
+class RefundHoldListResponse(BaseModel):
+    """Paginated list of refund hold records."""
+
+    total: int
+    holds: list[RefundHoldResponse]
+
+
+class RefundHoldResolveRequest(BaseModel):
+    """Request payload for resolving an active refund hold."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    outcome: RefundHoldStatus
+    note: str = Field(default="")
+
+
+def _refund_assessment_to_response(
+    assessment: RefundAssessment,
+) -> RefundAssessmentResponse:
+    return RefundAssessmentResponse(**assessment.to_dict())
+
+
+def _refund_hold_to_response(hold: RefundHoldRecord) -> RefundHoldResponse:
+    return RefundHoldResponse(**hold.to_dict())
+
+
 def create_app(
     *,
     model: FraudModel | None = None,
@@ -3487,6 +3596,7 @@ def create_app(
     promo_abuse_engine: PromoAbuseDefenseEngine | None = None,
     bnpl_engine: BnplFraudDefenseEngine | None = None,
     gift_card_engine: GiftCardFraudDefenseEngine | None = None,
+    refund_engine: RefundFraudDefenseEngine | None = None,
 ) -> FastAPI:
     """Create an application using an injected model or a trusted artifact path.
 
@@ -4226,6 +4336,24 @@ def create_app(
         ["tenant_id", "status"],
         registry=metrics_registry,
     )
+    refund_evaluations_counter = Counter(
+        "fraud_refund_evaluations_total",
+        "Total refund and return fraud evaluations performed.",
+        ["tenant_id", "risk_level", "action"],
+        registry=metrics_registry,
+    )
+    refund_signals_counter = Counter(
+        "fraud_refund_signals_total",
+        "Total refund fraud signals detected by signal type.",
+        ["tenant_id", "signal_type"],
+        registry=metrics_registry,
+    )
+    refund_holds_counter = Counter(
+        "fraud_refund_holds_total",
+        "Total refund holds placed or resolved.",
+        ["tenant_id", "status"],
+        registry=metrics_registry,
+    )
     merchant_anomalies_counter = Counter(
         "fraud_merchant_anomalies_total",
         "Total merchant risk and chargeback anomalies detected by anomaly type.",
@@ -4882,6 +5010,14 @@ def create_app(
         application.state.gift_card_evaluations_counter = gift_card_evaluations_counter
         application.state.gift_card_signals_counter = gift_card_signals_counter
         application.state.gift_card_freezes_counter = gift_card_freezes_counter
+        resolved_refund_engine = refund_engine or RefundFraudDefenseEngine(
+            case_manager=application.state.case_manager,
+            event_bus=resolved_event_bus,
+        )
+        application.state.refund_engine = resolved_refund_engine
+        application.state.refund_evaluations_counter = refund_evaluations_counter
+        application.state.refund_signals_counter = refund_signals_counter
+        application.state.refund_holds_counter = refund_holds_counter
         resolved_automation_bridge = automation_bridge or CrossEngineAutomationBridge(
             event_bus=resolved_event_bus,
             orchestrator=resolved_risk_orchestrator,
@@ -11666,6 +11802,177 @@ def create_app(
         )
         if engine is None:
             return {"status": "uninitialized", "total_assessments": 0, "total_freezes": 0}
+        return {**engine.store.summary(tenant_id=tenant_id), "status": "operational"}
+
+    @application.post(
+        "/v1/refunds/evaluate",
+        response_model=RefundAssessmentResponse,
+        responses={500: {"description": "Refund fraud engine not initialized."}},
+        tags=["refunds"],
+    )
+    async def refund_evaluate_endpoint(
+        request: Request,
+        payload: RefundEvaluateRequest,
+    ) -> RefundAssessmentResponse | JSONResponse:
+        """Evaluate a refund, return, or credit-voucher event for fraud and collusion."""
+        engine: RefundFraudDefenseEngine | None = getattr(request.app.state, "refund_engine", None)
+        if engine is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Refund fraud engine not initialized."},
+            )
+        event = RefundEvent(
+            account_id=payload.account_id,
+            order_id=payload.order_id,
+            merchant_id=payload.merchant_id,
+            refund_amount=payload.refund_amount,
+            original_purchase_amount=payload.original_purchase_amount,
+            action_type=payload.action_type,
+            refund_method=payload.refund_method,
+            original_card_fingerprint=payload.original_card_fingerprint,
+            payout_card_fingerprint=payload.payout_card_fingerprint,
+            receipt_verified=payload.receipt_verified,
+            item_returned=payload.item_returned,
+            approving_employee_id=payload.approving_employee_id,
+            device_id=payload.device_id,
+            ip_address=payload.ip_address,
+            days_since_purchase=payload.days_since_purchase,
+            prior_fraud_flag=payload.prior_fraud_flag,
+            tenant_id=payload.tenant_id,
+            metadata=payload.metadata,
+        )
+        assessment = engine.evaluate_event(event)
+        eval_c = getattr(request.app.state, "refund_evaluations_counter", None)
+        if eval_c is not None:
+            eval_c.labels(
+                tenant_id=assessment.tenant_id,
+                risk_level=RefundRiskLevel(assessment.risk_level).value,
+                action=RefundDefenseAction(assessment.defense_action).value,
+            ).inc()
+        sig_c = getattr(request.app.state, "refund_signals_counter", None)
+        if sig_c is not None:
+            for sig in assessment.signals:
+                sig_c.labels(
+                    tenant_id=assessment.tenant_id,
+                    signal_type=RefundSignalType(sig.signal_type).value,
+                ).inc()
+        hold_c = getattr(request.app.state, "refund_holds_counter", None)
+        if hold_c is not None and assessment.hold_id is not None:
+            hold_c.labels(
+                tenant_id=assessment.tenant_id,
+                status=RefundHoldStatus.ACTIVE.value,
+            ).inc()
+        return _refund_assessment_to_response(assessment)
+
+    @application.get(
+        "/v1/refunds/assessments",
+        response_model=RefundAssessmentListResponse,
+        responses={500: {"description": "Refund fraud engine not initialized."}},
+        tags=["refunds"],
+    )
+    async def refund_list_assessments_endpoint(
+        request: Request,
+        tenant_id: str | None = None,
+        account_id: str | None = None,
+        risk_level: RefundRiskLevel | None = None,
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> RefundAssessmentListResponse | JSONResponse:
+        """List refund fraud assessments with optional filters."""
+        engine: RefundFraudDefenseEngine | None = getattr(request.app.state, "refund_engine", None)
+        if engine is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Refund fraud engine not initialized."},
+            )
+        items = engine.store.list_assessments(
+            tenant_id=tenant_id,
+            account_id=account_id,
+            risk_level=risk_level,
+            limit=limit,
+        )
+        return RefundAssessmentListResponse(
+            total=len(items),
+            assessments=[_refund_assessment_to_response(item) for item in items],
+        )
+
+    @application.get(
+        "/v1/refunds/holds",
+        response_model=RefundHoldListResponse,
+        responses={500: {"description": "Refund fraud engine not initialized."}},
+        tags=["refunds"],
+    )
+    async def refund_list_holds_endpoint(
+        request: Request,
+        tenant_id: str | None = None,
+        status: RefundHoldStatus | None = None,
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> RefundHoldListResponse | JSONResponse:
+        """List reversible refund payout holds."""
+        engine: RefundFraudDefenseEngine | None = getattr(request.app.state, "refund_engine", None)
+        if engine is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Refund fraud engine not initialized."},
+            )
+        items = engine.store.list_holds(tenant_id=tenant_id, status=status, limit=limit)
+        return RefundHoldListResponse(
+            total=len(items),
+            holds=[_refund_hold_to_response(item) for item in items],
+        )
+
+    @application.post(
+        "/v1/refunds/holds/{hold_id}/resolve",
+        response_model=RefundHoldResponse,
+        responses={
+            400: {"description": "Invalid resolution outcome."},
+            404: {"description": "Refund hold not found."},
+            500: {"description": "Refund fraud engine not initialized."},
+        },
+        tags=["refunds"],
+    )
+    async def refund_resolve_hold_endpoint(
+        request: Request,
+        hold_id: str,
+        payload: RefundHoldResolveRequest,
+    ) -> RefundHoldResponse | JSONResponse:
+        """Resolve an active refund payout hold."""
+        engine: RefundFraudDefenseEngine | None = getattr(request.app.state, "refund_engine", None)
+        if engine is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Refund fraud engine not initialized."},
+            )
+        try:
+            hold = engine.resolve_hold(
+                hold_id,
+                outcome=payload.outcome,
+                note=payload.note,
+            )
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"detail": str(exc)})
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
+        hold_c = getattr(request.app.state, "refund_holds_counter", None)
+        if hold_c is not None:
+            hold_c.labels(
+                tenant_id=hold.tenant_id,
+                status=RefundHoldStatus(hold.status).value,
+            ).inc()
+        return _refund_hold_to_response(hold)
+
+    @application.get(
+        "/v1/refunds/metrics",
+        response_model=dict[str, Any],
+        tags=["refunds"],
+    )
+    async def refund_metrics_endpoint(
+        request: Request,
+        tenant_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Return operational summary metrics for the refund defense engine."""
+        engine: RefundFraudDefenseEngine | None = getattr(request.app.state, "refund_engine", None)
+        if engine is None:
+            return {"status": "uninitialized", "total_assessments": 0, "total_holds": 0}
         return {**engine.store.summary(tenant_id=tenant_id), "status": "operational"}
 
     @application.get(
