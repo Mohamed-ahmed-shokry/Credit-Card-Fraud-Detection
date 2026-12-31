@@ -8454,3 +8454,89 @@ def test_gift_card_api_error_branches(api_context: tuple[Path, Any, Path]) -> No
         uninit = client.get("/v1/gift-cards/metrics")
         assert uninit.status_code == 200
         assert uninit.json()["status"] == "uninitialized"
+
+
+def test_automation_bridge_gift_card_correlation_api(
+    api_context: tuple[Path, Any, Path],
+) -> None:
+    """Validate /v1/automation/correlate-gift-card, live cascade, policy toggles, and metric."""
+    _, model, _ = api_context
+    app = create_app(model=model)
+
+    with TestClient(app) as client:
+        # 1. Manual correlation via POST /v1/automation/correlate-gift-card
+        corr = client.post(
+            "/v1/automation/correlate-gift-card",
+            json={
+                "account_id": "acct-gc-bridge-1",
+                "card_id": "card-gc-bridge-1",
+                "merchant_id": "merch-egift-1",
+                "amount": 1200.0,
+                "risk_score": 0.92,
+                "tenant_id": "tenant-gc-bridge",
+            },
+        )
+        assert corr.status_code == 200
+        body = corr.json()
+        assert body["action"] == "correlate_gift_card_cashout_ring"
+        assert body["status"] == "executed"
+        assert body["soar_execution_id"] is not None
+        assert body["metadata"]["freeze_id"] is not None
+        assert "gift_card_to_mule_cashout_ring" in body["metadata"]["patterns_detected"]
+
+        # 2. Live gift-card event with prior fraud flag auto-correlates via EventBus
+        app.state.gift_card_engine.store.mark_fraud_identifier("acct-gc-bridge-2")
+        ev = client.post(
+            "/v1/gift-cards/evaluate",
+            json={
+                "account_id": "acct-gc-bridge-2",
+                "card_id": "card-gc-bridge-2",
+                "merchant_id": "merch-egift-2",
+                "action_type": "purchase",
+                "card_type": "digital_egift",
+                "amount": 1500.0,
+                "quantity": 10,
+                "purchaser_email": "buyer@example.com",
+                "recipient_email": "cashout@throwaway.test",
+                "account_age_hours": 1.5,
+                "tenant_id": "tenant-gc-bridge",
+            },
+        )
+        assert ev.status_code == 200
+        assert ev.json()["freeze_id"] is not None
+
+        disps = client.get(
+            "/v1/automation/dispatches?entity_id=acct-gc-bridge-2"
+            "&action=correlate_gift_card_cashout_ring"
+        )
+        assert disps.status_code == 200
+        assert len(disps.json()) >= 1
+
+        # 3. Status reports gift_card_correlations_count and policy toggles round-trip
+        st = client.get("/v1/automation/status")
+        assert st.status_code == 200
+        assert st.json()["gift_card_correlations_count"] >= 2
+
+        pol = client.post(
+            "/v1/automation/policy",
+            json={
+                "auto_forward_gift_card_signals": False,
+                "auto_freeze_gift_cards": False,
+            },
+        )
+        assert pol.status_code == 200
+        assert pol.json()["policy"]["auto_forward_gift_card_signals"] is False
+        assert pol.json()["policy"]["auto_freeze_gift_cards"] is False
+
+        # 4. Prometheus metric recorded
+        metrics = client.get("/metrics")
+        assert metrics.status_code == 200
+        assert "fraud_automation_bridge_gift_card_correlations_total" in metrics.text
+
+        # 5. Uninitialized bridge returns 500
+        app.state.automation_bridge = None
+        err = client.post(
+            "/v1/automation/correlate-gift-card",
+            json={"account_id": "a-missing"},
+        )
+        assert err.status_code == 500
