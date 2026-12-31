@@ -371,4 +371,15 @@ def test_engine_evaluate_hold_resolve_case_and_events() -> None:
         == 1
     )
     assert len(engine.store.list_holds(tenant_id="other")) == 0
+    assert (
+        len(
+            engine.store.list_assessments(
+                tenant_id="default",
+                account_id="acct_risky",
+                risk_level=RefundRiskLevel.CRITICAL,
+            )
+        )
+        == 1
+    )
+    assert len(engine.store.list_assessments(tenant_id="other")) == 0
     assert engine.store.summary(tenant_id="other")["total_assessments"] == 0

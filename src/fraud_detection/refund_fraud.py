@@ -676,6 +676,25 @@ class RefundFraudStore:
                 evicted = self._assessment_order.pop(0)
                 self._assessments.pop(evicted, None)
 
+    def list_assessments(
+        self,
+        *,
+        tenant_id: str | None = None,
+        account_id: str | None = None,
+        risk_level: RefundRiskLevel | str | None = None,
+        limit: int = 100,
+    ) -> list[RefundAssessment]:
+        target_level = RefundRiskLevel(str(risk_level).lower()) if risk_level else None
+        with self._lock:
+            items = [self._assessments[aid] for aid in reversed(self._assessment_order)]
+            if tenant_id is not None:
+                items = [item for item in items if item.tenant_id == tenant_id]
+            if account_id is not None:
+                items = [item for item in items if item.account_id == account_id]
+            if target_level is not None:
+                items = [item for item in items if RefundRiskLevel(item.risk_level) is target_level]
+            return items[: max(0, int(limit))]
+
     def record_hold(self, hold: RefundHoldRecord) -> None:
         with self._lock:
             self._holds[hold.hold_id] = hold
