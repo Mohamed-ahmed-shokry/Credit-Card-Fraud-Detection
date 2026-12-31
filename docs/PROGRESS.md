@@ -7,7 +7,7 @@
 
 ## Task Status
 - [x] Task 1: Define Phase 66 roadmap & initialize `docs/PROGRESS.md`.
-- [ ] Task 2: Add `RiskDomain.GIFT_CARD_FRAUD` and `CrossSignalPattern.GIFT_CARD_TO_MULE_CASHOUT_RING` in `src/fraud_detection/risk_orchestrator.py` + unit tests in `tests/test_risk_orchestrator.py`.
+- [x] Task 2: Add `RiskDomain.GIFT_CARD_FRAUD` and `CrossSignalPattern.GIFT_CARD_TO_MULE_CASHOUT_RING` in `src/fraud_detection/risk_orchestrator.py` + unit tests in `tests/test_risk_orchestrator.py`.
 - [ ] Task 3: Extend `BridgeRuleAction`, `BridgePolicy`, `AutomationBridgeStore`, and `CrossEngineAutomationBridge` in `src/fraud_detection/automation_bridge.py` for Gift Card ↔ Orchestrator ↔ SOAR correlation + unit tests in `tests/test_automation_bridge.py`.
 - [ ] Task 4: Wire `gift_card_engine` into `CrossEngineAutomationBridge`, add `POST /v1/automation/correlate-gift-card`, policy flags, and Prometheus counter in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
 - [ ] Task 5: Add `automation-correlate-gift-card` CLI command and `automation-summary` correlation output in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
@@ -16,7 +16,7 @@
 ## Acceptance Criteria Status
 | Criterion | Status | Evidence |
 |-----------|--------|----------|
-| AC-1 (Orchestrator Domain & Pattern) | PENDING | — |
+| AC-1 (Orchestrator Domain & Pattern) | PASSED | `RiskDomain.GIFT_CARD_FRAUD` and `CrossSignalPattern.GIFT_CARD_TO_MULE_CASHOUT_RING` verified in `tests/test_risk_orchestrator.py` (`12 passed`) |
 | AC-2 (Automation Bridge Correlation & EventBus) | PENDING | — |
 | AC-3 (REST API & Metrics) | PENDING | — |
 | AC-4 (CLI Workflows) | PENDING | — |
