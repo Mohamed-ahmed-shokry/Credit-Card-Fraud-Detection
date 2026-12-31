@@ -29,6 +29,11 @@ from fraud_detection.card_testing import (
     ThrottleStatus,
 )
 from fraud_detection.events import EventBus, EventType, FraudDomainEvent
+from fraud_detection.gift_card_fraud import (
+    GiftCardFraudDefenseEngine,
+    GiftCardFreezeRecord,
+    GiftCardFreezeStatus,
+)
 from fraud_detection.mule_detection import (
     MuleDetectionEngine,
     MuleTransferRecord,
@@ -418,6 +423,7 @@ class CrossEngineAutomationBridge:
         card_testing_engine: CardTestingDefenseEngine | None = None,
         promo_abuse_engine: PromoAbuseDefenseEngine | None = None,
         bnpl_engine: BnplFraudDefenseEngine | None = None,
+        gift_card_engine: GiftCardFraudDefenseEngine | None = None,
         policy: BridgePolicy | None = None,
         store: AutomationBridgeStore | None = None,
     ) -> None:
@@ -429,6 +435,7 @@ class CrossEngineAutomationBridge:
         self.card_testing_engine = card_testing_engine
         self.promo_abuse_engine = promo_abuse_engine
         self.bnpl_engine = bnpl_engine
+        self.gift_card_engine = gift_card_engine
         self.policy = policy or BridgePolicy()
         self.store = store or AutomationBridgeStore()
         self._lock = threading.RLock()
@@ -458,6 +465,8 @@ class CrossEngineAutomationBridge:
                 EventType.LOYALTY_WALLET_FROZEN,
                 EventType.BNPL_ABUSE_DETECTED,
                 EventType.BNPL_PLAN_HELD,
+                EventType.GIFT_CARD_ABUSE_DETECTED,
+                EventType.GIFT_CARD_FROZEN,
             )
             for ev_type in watched:
                 tok = self.event_bus.subscribe(self._on_event, event_type=ev_type)
