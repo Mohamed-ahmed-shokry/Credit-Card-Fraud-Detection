@@ -73,6 +73,7 @@ class BridgeRuleAction(StrEnum):
     CORRELATE_CARD_TESTING_MERCHANT = "correlate_card_testing_merchant"
     CORRELATE_PROMO_ABUSE_RING = "correlate_promo_abuse_ring"
     CORRELATE_BNPL_FPD_RING = "correlate_bnpl_fpd_ring"
+    CORRELATE_GIFT_CARD_CASHOUT_RING = "correlate_gift_card_cashout_ring"
 
 
 class BridgeDispatchStatus(StrEnum):
