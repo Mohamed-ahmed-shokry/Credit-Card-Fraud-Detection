@@ -437,3 +437,79 @@ class TrialFarmingAnalyzer:
                 )
             )
         return signals
+
+
+class CardCyclingAnalyzer:
+    """Detects card-fingerprint cycling across accounts and failed re-bill velocity spikes."""
+
+    def __init__(
+        self,
+        *,
+        window_days: float = 30.0,
+        card_account_threshold: int = 3,
+        failed_rebill_threshold: int = 3,
+    ) -> None:
+        self.window_days = float(window_days)
+        self.card_account_threshold = int(card_account_threshold)
+        self.failed_rebill_threshold = int(failed_rebill_threshold)
+
+    def analyze(
+        self,
+        event: SubscriptionEvent,
+        history: list[SubscriptionEvent],
+        *,
+        reference_time: datetime | None = None,
+    ) -> list[SubscriptionRiskSignal]:
+        now = reference_time or _parse_iso(event.timestamp)
+        cutoff = now - timedelta(days=self.window_days)
+        recent = [ev for ev in history if _parse_iso(ev.timestamp) >= cutoff]
+        signals: list[SubscriptionRiskSignal] = []
+
+        if event.card_fingerprint:
+            accounts = {event.account_id}
+            accounts.update(
+                ev.account_id for ev in recent if ev.card_fingerprint == event.card_fingerprint
+            )
+            if len(accounts) >= self.card_account_threshold:
+                severity = _clamp(
+                    0.6 + 0.1 * (len(accounts) - self.card_account_threshold),
+                    0.6,
+                    0.92,
+                )
+                signals.append(
+                    SubscriptionRiskSignal(
+                        signal_type=SubscriptionSignalType.CARD_FINGERPRINT_CYCLING,
+                        severity=severity,
+                        detail=(
+                            f"Card fingerprint cycled across {len(accounts)} accounts "
+                            f"within {int(self.window_days)}d"
+                        ),
+                        evidence={"accounts_count": len(accounts)},
+                    )
+                )
+
+        if event.rebill_failed:
+            prior_failures = sum(
+                1
+                for ev in recent
+                if ev.account_id == event.account_id and ev.rebill_failed
+            )
+            total_failures = prior_failures + 1
+            if total_failures >= self.failed_rebill_threshold:
+                severity = _clamp(
+                    0.5 + 0.1 * (total_failures - self.failed_rebill_threshold),
+                    0.5,
+                    0.85,
+                )
+                signals.append(
+                    SubscriptionRiskSignal(
+                        signal_type=SubscriptionSignalType.FAILED_REBILL_VELOCITY,
+                        severity=severity,
+                        detail=(
+                            f"Account {event.account_id} hit {total_failures} failed "
+                            f"re-bill attempts within {int(self.window_days)}d"
+                        ),
+                        evidence={"failed_rebill_count": total_failures},
+                    )
+                )
+        return signals
