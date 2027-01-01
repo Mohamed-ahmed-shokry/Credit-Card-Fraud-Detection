@@ -270,18 +270,6 @@ from fraud_detection.refund_fraud import (
     RefundRiskLevel,
     RefundSignalType,
 )
-from fraud_detection.subscription_abuse import (
-    PlanTier,
-    SubscriptionAbuseDefenseEngine,
-    SubscriptionActionType,
-    SubscriptionAssessment,
-    SubscriptionDefenseAction,
-    SubscriptionEvent,
-    SubscriptionFreezeRecord,
-    SubscriptionFreezeStatus,
-    SubscriptionRiskLevel,
-    SubscriptionSignalType,
-)
 from fraud_detection.retraining import (
     ChallengerSafetyVerifier,
     ChallengerTrainer,
@@ -321,6 +309,18 @@ from fraud_detection.soar import (
     PlaybookRunStatus,
     ResponsePlaybook,
     SoarEngine,
+)
+from fraud_detection.subscription_abuse import (
+    PlanTier,
+    SubscriptionAbuseDefenseEngine,
+    SubscriptionActionType,
+    SubscriptionAssessment,
+    SubscriptionDefenseAction,
+    SubscriptionEvent,
+    SubscriptionFreezeRecord,
+    SubscriptionFreezeStatus,
+    SubscriptionRiskLevel,
+    SubscriptionSignalType,
 )
 from fraud_detection.synthetic_identity import (
     AuthorizedUserRecord,
