@@ -3886,7 +3886,7 @@ Integrate the Phase 67 `RefundFraudDefenseEngine` into `UnifiedRiskOrchestrator`
 
 ## Phase 69 — Subscription, Free-Trial & Recurring Billing Abuse Defense Engine
 
-### Status: In Progress
+### Status: Completed
 
 ### Objective & Demonstrable Outcome
 
@@ -3942,6 +3942,9 @@ Build an in-process, zero-dependency `SubscriptionAbuseDefenseEngine` (`src/frau
 - Task 5: Wire `SubscriptionAbuseDefenseEngine` into `create_app`, add `/v1/subscriptions/*` REST endpoints and Prometheus counters in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
 - Task 6: Add `subscription-evaluate`, `subscription-freeze-resolve`, and `subscription-summary` CLI commands in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
 - Task 7: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`), verify full local CI, push Draft PR #54, and confirm 100% Green remote CI.
+
+### Micro-Commits
+- `fa46fd8`..`8c80ef7`: Defined Phase 69 roadmap and progress record, implemented `src/fraud_detection/subscription_abuse.py` (`PlanTier`, `SubscriptionActionType`, `SubscriptionSignalType`, `SubscriptionRiskLevel`, `SubscriptionDefenseAction`, `SubscriptionFreezeStatus`, `SubscriptionEvent`, `SubscriptionRiskSignal`, `SubscriptionFreezeRecord`, `SubscriptionAssessment`, `TrialFarmingAnalyzer`, `CardCyclingAnalyzer`, `ChurnAndPriorAbuseAnalyzer`, `SubscriptionAbuseStore`, `SubscriptionAbuseDefenseEngine`), registered `SUBSCRIPTION_EVALUATED` / `SUBSCRIPTION_ABUSE_DETECTED` / `SUBSCRIPTION_FROZEN` / `SUBSCRIPTION_FREEZE_RESOLVED` in `events.py`, wired `/v1/subscriptions/*` REST endpoints and Prometheus counters in `api.py`, added `subscription-evaluate` / `subscription-freeze-resolve` / `subscription-summary` CLI commands in `cli.py`, added unit/API/CLI tests (`tests/test_subscription_abuse.py`, `tests/test_api.py`, `tests/test_cli.py`), updated `ARCHITECTURE.md` and `README.md`, and verified full local CI (`1351 passed`, `97.36%` total branch coverage, `subscription_abuse.py` at `98%`, `mypy` 0 issues across 47 source files, `build` + `twine check` passed).
 
 
 ## Contributing to the roadmap
