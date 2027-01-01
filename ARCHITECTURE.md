@@ -1247,6 +1247,25 @@ flowchart LR
 - **Automation Bridge**: Adds `BridgeRuleAction.CORRELATE_REFUND_ABUSE_RING`, `BridgePolicy.auto_forward_refund_signals` / `auto_hold_refunds`, `refund_correlations_count` summary tracking, `refund_engine` wiring, EventBus subscriptions (total `16`), and `correlate_refund_incident(...)`.
 
 
+## Subscription, Free-Trial & Recurring Billing Abuse Defense Engine (Phase 69)
+
+Phase 69 adds an in-process, zero-dependency `SubscriptionAbuseDefenseEngine` (`src/fraud_detection/subscription_abuse.py`) that detects multi-account free-trial farming, virtual/prepaid trial abuse, card-fingerprint cycling, failed re-bill velocity spikes, rapid cancel-and-resubscribe churning, and prior confirmed abuse markers:
+
+```mermaid
+flowchart LR
+    Req["Subscription / Trial Event\n(REST API or CLI)"] --> Eng["SubscriptionAbuseDefenseEngine"]
+    Eng --> A1["TrialFarmingAnalyzer\n(shared device/IP/email & virtual cards)"]
+    Eng --> A2["CardCyclingAnalyzer\n(fingerprint cycling & failed rebills)"]
+    Eng --> A3["ChurnAndPriorAbuseAnalyzer\n(rapid churn & confirmed markers)"]
+    Eng --> CM["CaseManager\n(HIGH / CRITICAL escalation)"]
+    Eng --> Bus["EventBus\n(SUBSCRIPTION_*)"]
+    Eng --> Store["SubscriptionAbuseStore\n(/v1/subscriptions/* & CLI)"]
+```
+
+- **Analyzers**: Detect `FREE_TRIAL_FARMING`, `VIRTUAL_PREPAID_TRIAL_ABUSE`, `CARD_FINGERPRINT_CYCLING`, `FAILED_REBILL_VELOCITY`, `RAPID_CHURN_RESUBSCRIBE`, and `PRIOR_SUBSCRIPTION_ABUSE`.
+- **Store, EventBus, API & CLI**: `SubscriptionAbuseStore` maintains thread-safe event, assessment, freeze, and confirmed-abuse marker ledgers with capacity eviction and JSON persistence; `SubscriptionAbuseDefenseEngine` escalates `HIGH`/`CRITICAL` events to `CaseManager` and emits `SUBSCRIPTION_EVALUATED`, `SUBSCRIPTION_ABUSE_DETECTED`, `SUBSCRIPTION_FROZEN`, and `SUBSCRIPTION_FREEZE_RESOLVED`; FastAPI exposes `/v1/subscriptions/*` endpoints and Prometheus counters (`fraud_subscription_evaluations_total`, `fraud_subscription_signals_total`, `fraud_subscription_freezes_total`); Typer CLI exposes `subscription-evaluate`, `subscription-freeze-resolve`, and `subscription-summary`.
+
+
 ## Extension guidance
 
 
