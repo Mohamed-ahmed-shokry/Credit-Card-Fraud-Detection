@@ -473,3 +473,36 @@ def test_gift_card_to_mule_cashout_ring_cross_signal_pattern() -> None:
         ],
     )
     assert CrossSignalPattern.GIFT_CARD_TO_MULE_CASHOUT_RING in ato_assessment.patterns_detected
+
+
+def test_refund_to_first_party_abuse_ring_cross_signal_pattern() -> None:
+    orch = UnifiedRiskOrchestrator()
+    assessment = orch.evaluate_entity(
+        "acct-rf-ring-1",
+        signals=[
+            DomainRiskSignal(entity_id="acct-rf-ring-1", domain=RiskDomain.REFUND_FRAUD, score=0.90),
+            DomainRiskSignal(entity_id="acct-rf-ring-1", domain=RiskDomain.FIRST_PARTY, score=0.80),
+        ],
+    )
+    assert CrossSignalPattern.REFUND_TO_FIRST_PARTY_ABUSE_RING in assessment.patterns_detected
+    assert assessment.risk_level in {UnifiedRiskLevel.HIGH, UnifiedRiskLevel.CRITICAL}
+    restored = UnifiedRiskAssessment.from_dict(assessment.to_dict())
+    assert CrossSignalPattern.REFUND_TO_FIRST_PARTY_ABUSE_RING in restored.patterns_detected
+
+    txn_assessment = orch.evaluate_entity(
+        "acct-rf-txn-2",
+        signals=[
+            DomainRiskSignal(entity_id="acct-rf-txn-2", domain="refund_fraud", score=0.86),
+            DomainRiskSignal(entity_id="acct-rf-txn-2", domain=RiskDomain.TRANSACTION, score=0.78),
+        ],
+    )
+    assert CrossSignalPattern.REFUND_TO_FIRST_PARTY_ABUSE_RING in txn_assessment.patterns_detected
+
+    ato_assessment = orch.evaluate_entity(
+        "acct-rf-ato-3",
+        signals=[
+            DomainRiskSignal(entity_id="acct-rf-ato-3", domain="refund_fraud", score=0.85),
+            DomainRiskSignal(entity_id="acct-rf-ato-3", domain=RiskDomain.ATO, score=0.76),
+        ],
+    )
+    assert CrossSignalPattern.REFUND_TO_FIRST_PARTY_ABUSE_RING in ato_assessment.patterns_detected
