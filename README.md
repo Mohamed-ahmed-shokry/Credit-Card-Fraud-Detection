@@ -2615,6 +2615,27 @@ FastAPI Refund Fraud Defense REST endpoints:
 - `GET /v1/refunds/metrics`: Return operational summary metrics.
 - Prometheus metrics: `fraud_refund_evaluations_total`, `fraud_refund_signals_total`, `fraud_refund_holds_total`.
 
+### Refund & Return ↔ First-Party / Merchant / ATO Bridge Correlation (Phase 68)
+
+```bash
+# Correlate refund abuse risk with protective refund hold, Orchestrator, and SOAR
+fraud-detect automation-correlate-refund \
+  --account acct_rf_101 \
+  --order ord_rf_909 \
+  --merchant merch_retail_1 \
+  --amount 320.0 \
+  --score 0.91 \
+  --format table
+
+# View cross-engine automation bridge summary (includes Refund Corr.)
+fraud-detect automation-summary --format table
+```
+
+FastAPI Refund Bridge Correlation REST endpoint:
+- `POST /v1/automation/correlate-refund`: Correlate refund abuse risk into a protective `RefundHoldRecord`, `UnifiedRiskOrchestrator` (`REFUND_TO_FIRST_PARTY_ABUSE_RING`) assessment, and `SoarEngine` containment playbook.
+- Policy toggles on `POST /v1/automation/policy`: `auto_forward_refund_signals`, `auto_hold_refunds`.
+- Prometheus metric: `fraud_automation_bridge_refund_correlations_total`.
+
 ## Reference label-delay analysis
 
 
