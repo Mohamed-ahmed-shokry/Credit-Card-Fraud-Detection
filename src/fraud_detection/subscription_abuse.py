@@ -11,7 +11,7 @@ lifecycle events to ``EventBus``.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
 from uuid import uuid4
@@ -191,7 +191,6 @@ class SubscriptionEvent:
             metadata=dict(payload.get("metadata", {})),
         )
 
-
 @dataclass(slots=True)
 class SubscriptionRiskSignal:
     """Single subscription abuse indicator emitted by an analyzer."""
@@ -361,3 +360,80 @@ class SubscriptionAssessment:
             timestamp=str(payload.get("timestamp", _utc_now_iso())),
             metadata=dict(payload.get("metadata", {})),
         )
+
+
+class TrialFarmingAnalyzer:
+    """Detects multi-account free-trial farming and virtual/prepaid trial abuse."""
+
+    def __init__(
+        self,
+        *,
+        window_days: float = 30.0,
+        linked_account_threshold: int = 3,
+    ) -> None:
+        self.window_days = float(window_days)
+        self.linked_account_threshold = int(linked_account_threshold)
+
+    def analyze(
+        self,
+        event: SubscriptionEvent,
+        history: list[SubscriptionEvent],
+        *,
+        reference_time: datetime | None = None,
+    ) -> list[SubscriptionRiskSignal]:
+        now = reference_time or _parse_iso(event.timestamp)
+        cutoff = now - timedelta(days=self.window_days)
+        recent = [ev for ev in history if _parse_iso(ev.timestamp) >= cutoff]
+        signals: list[SubscriptionRiskSignal] = []
+
+        action = SubscriptionActionType(event.action_type)
+        tier = PlanTier(event.plan_tier)
+        is_trial = action is SubscriptionActionType.TRIAL_SIGNUP or tier is PlanTier.FREE_TRIAL
+        if not is_trial:
+            return signals
+
+        canon_email = _canonical_email(event.email) if event.email else ""
+        linked_accounts: set[str] = {event.account_id}
+        if event.device_id:
+            linked_accounts.update(
+                ev.account_id for ev in recent if ev.device_id == event.device_id
+            )
+        if event.ip_address:
+            linked_accounts.update(
+                ev.account_id for ev in recent if ev.ip_address == event.ip_address
+            )
+        if canon_email:
+            linked_accounts.update(
+                ev.account_id
+                for ev in recent
+                if ev.email and _canonical_email(ev.email) == canon_email
+            )
+
+        if len(linked_accounts) >= self.linked_account_threshold:
+            severity = _clamp(
+                0.55 + 0.1 * (len(linked_accounts) - self.linked_account_threshold),
+                0.55,
+                0.92,
+            )
+            signals.append(
+                SubscriptionRiskSignal(
+                    signal_type=SubscriptionSignalType.FREE_TRIAL_FARMING,
+                    severity=severity,
+                    detail=(
+                        f"{len(linked_accounts)} accounts share device, IP, or canonical "
+                        f"email for free trials within {int(self.window_days)}d"
+                    ),
+                    evidence={"linked_accounts_count": len(linked_accounts)},
+                )
+            )
+
+        if event.is_virtual_or_prepaid_card:
+            signals.append(
+                SubscriptionRiskSignal(
+                    signal_type=SubscriptionSignalType.VIRTUAL_PREPAID_TRIAL_ABUSE,
+                    severity=0.45,
+                    detail="Free-trial signup attempted with a virtual or prepaid card",
+                    evidence={"is_virtual_or_prepaid_card": True},
+                )
+            )
+        return signals
