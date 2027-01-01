@@ -313,7 +313,7 @@ def test_cross_engine_bridge_live_event_bus_cascade_and_wallet_feedback() -> Non
     assert noop_rec.soar_execution_id is None
     assert noop_rec.suspended_token_ids == []
 
-    assert bridge.detach() == 14
+    assert bridge.detach() == 16
     assert bridge.is_attached is False
     assert bridge.detach() == 0
 
@@ -949,3 +949,100 @@ def test_gift_card_to_mule_cashout_bridge_correlation_and_event_bus() -> None:
     assert bare_gc.status is BridgeDispatchStatus.EXECUTED
     assert bare_gc.soar_execution_id is None
     assert bare_gc.metadata["freeze_id"] is None
+
+
+def test_refund_event_auto_correlation_and_guards() -> None:
+    from fraud_detection.refund_fraud import (
+        RefundEvent,
+        RefundFraudDefenseEngine,
+        RefundMethod,
+    )
+
+    bus = EventBus()
+    orch = UnifiedRiskOrchestrator()
+    soar = SoarEngine()
+    refund_engine = RefundFraudDefenseEngine(event_bus=bus)
+    bridge = CrossEngineAutomationBridge(
+        event_bus=bus,
+        orchestrator=orch,
+        soar_engine=soar,
+        refund_engine=refund_engine,
+    )
+    assert bridge.attach() is True
+
+    # 1. Live high-risk refund event auto-correlates via EventBus and reuses existing hold
+    assessment = refund_engine.evaluate_event(
+        RefundEvent(
+            account_id="acct_rf_bridge_1",
+            order_id="ord_rf_bridge_1",
+            merchant_id="merch_rf_1",
+            refund_amount=250.0,
+            original_purchase_amount=250.0,
+            refund_method=RefundMethod.DIFFERENT_CARD,
+            original_card_fingerprint="fp_1",
+            payout_card_fingerprint="fp_2",
+            receipt_verified=False,
+            item_returned=False,
+            tenant_id="t_rf",
+        )
+    )
+    assert assessment.hold_id is not None
+    assert bridge.store.summary()["refund_correlations_count"] >= 1
+
+    # 2. Second correlation within cooldown window -> SKIPPED_COOLDOWN
+    cooled = bridge.correlate_refund_incident(
+        account_id="acct_rf_bridge_1",
+        order_id="ord_rf_bridge_1",
+        merchant_id="merch_rf_1",
+        refund_amount=250.0,
+        risk_score=0.90,
+        tenant_id="t_rf",
+    )
+    assert cooled.status is BridgeDispatchStatus.SKIPPED_COOLDOWN
+
+    # 3. Manual correlation for fresh account creates a new protective hold
+    manual = bridge.correlate_refund_incident(
+        account_id="acct_rf_bridge_2",
+        order_id="ord_rf_bridge_2",
+        merchant_id="merch_rf_2",
+        refund_amount=400.0,
+        risk_score=0.89,
+        tenant_id="t_rf",
+    )
+    assert manual.status is BridgeDispatchStatus.EXECUTED
+    assert manual.metadata["hold_id"] is not None
+    created_hold = refund_engine.store.get_hold(manual.metadata["hold_id"])
+    assert created_hold is not None
+    assert created_hold.order_id == "ord_rf_bridge_2"
+
+    # 4. Event missing account_id is ignored safely
+    assert (
+        bridge.handle_event(
+            FraudDomainEvent(
+                event_type=EventType.REFUND_ABUSE_DETECTED,
+                tenant_id="t_rf",
+                payload={"order_id": "ord_only"},
+            )
+        )
+        is None
+    )
+
+    # 5. Paused bridge -> SKIPPED_DISABLED & policy round-trip
+    bridge.pause()
+    paused = bridge.correlate_refund_incident(account_id="acct_rf_paused")
+    assert paused.status is BridgeDispatchStatus.SKIPPED_DISABLED
+    bridge.resume()
+
+    pol = BridgePolicy.from_dict(
+        {
+            "auto_forward_refund_signals": False,
+            "auto_hold_refunds": False,
+            "cooldown_seconds": 0,
+        }
+    )
+    assert pol.to_dict()["auto_hold_refunds"] is False
+    bare = CrossEngineAutomationBridge(policy=pol)
+    bare_rf = bare.correlate_refund_incident(account_id="acct_rf_bare", risk_score=0.75)
+    assert bare_rf.status is BridgeDispatchStatus.EXECUTED
+    assert bare_rf.soar_execution_id is None
+    assert bare_rf.metadata["hold_id"] is None
