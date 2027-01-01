@@ -197,6 +197,7 @@ class SubscriptionEvent:
             metadata=dict(payload.get("metadata", {})),
         )
 
+
 @dataclass(slots=True)
 class SubscriptionRiskSignal:
     """Single subscription abuse indicator emitted by an analyzer."""
@@ -496,9 +497,7 @@ class CardCyclingAnalyzer:
 
         if event.rebill_failed:
             prior_failures = sum(
-                1
-                for ev in recent
-                if ev.account_id == event.account_id and ev.rebill_failed
+                1 for ev in recent if ev.account_id == event.account_id and ev.rebill_failed
             )
             total_failures = prior_failures + 1
             if total_failures >= self.failed_rebill_threshold:
@@ -653,9 +652,7 @@ class SubscriptionAbuseStore:
                 items = [item for item in items if item.account_id == account_id]
             if target_level is not None:
                 items = [
-                    item
-                    for item in items
-                    if SubscriptionRiskLevel(item.risk_level) is target_level
+                    item for item in items if SubscriptionRiskLevel(item.risk_level) is target_level
                 ]
             return items[: max(0, int(limit))]
 
@@ -685,9 +682,7 @@ class SubscriptionAbuseStore:
                 items = [item for item in items if item.tenant_id == tenant_id]
             if target_status is not None:
                 items = [
-                    item
-                    for item in items
-                    if SubscriptionFreezeStatus(item.status) is target_status
+                    item for item in items if SubscriptionFreezeStatus(item.status) is target_status
                 ]
             return items[: max(0, int(limit))]
 
