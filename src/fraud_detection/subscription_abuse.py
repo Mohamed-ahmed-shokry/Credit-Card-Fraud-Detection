@@ -513,3 +513,79 @@ class CardCyclingAnalyzer:
                     )
                 )
         return signals
+
+
+class ChurnAndPriorAbuseAnalyzer:
+    """Detects rapid cancel-and-resubscribe churning and prior confirmed abuse markers."""
+
+    def __init__(
+        self,
+        *,
+        window_days: float = 14.0,
+        churn_cancel_threshold: int = 2,
+    ) -> None:
+        self.window_days = float(window_days)
+        self.churn_cancel_threshold = int(churn_cancel_threshold)
+
+    def analyze(
+        self,
+        event: SubscriptionEvent,
+        history: list[SubscriptionEvent],
+        *,
+        abuse_identifiers: set[str] | None = None,
+        reference_time: datetime | None = None,
+    ) -> list[SubscriptionRiskSignal]:
+        now = reference_time or _parse_iso(event.timestamp)
+        cutoff = now - timedelta(days=self.window_days)
+        recent = [ev for ev in history if _parse_iso(ev.timestamp) >= cutoff]
+        markers = abuse_identifiers or set()
+        signals: list[SubscriptionRiskSignal] = []
+
+        action = SubscriptionActionType(event.action_type)
+        if action in {
+            SubscriptionActionType.TRIAL_SIGNUP,
+            SubscriptionActionType.PAID_SIGNUP,
+            SubscriptionActionType.REACTIVATE,
+        }:
+            cancels = sum(
+                1
+                for ev in recent
+                if ev.account_id == event.account_id
+                and SubscriptionActionType(ev.action_type) is SubscriptionActionType.CANCEL
+            )
+            if cancels >= self.churn_cancel_threshold:
+                severity = _clamp(
+                    0.55 + 0.1 * (cancels - self.churn_cancel_threshold),
+                    0.55,
+                    0.88,
+                )
+                signals.append(
+                    SubscriptionRiskSignal(
+                        signal_type=SubscriptionSignalType.RAPID_CHURN_RESUBSCRIBE,
+                        severity=severity,
+                        detail=(
+                            f"Account {event.account_id} resubscribed after {cancels} "
+                            f"cancellations within {int(self.window_days)}d"
+                        ),
+                        evidence={"recent_cancellations": cancels},
+                    )
+                )
+
+        if (
+            event.prior_abuse_flag
+            or event.account_id in markers
+            or (event.card_fingerprint and event.card_fingerprint in markers)
+            or (event.device_id and event.device_id in markers)
+        ):
+            signals.append(
+                SubscriptionRiskSignal(
+                    signal_type=SubscriptionSignalType.PRIOR_SUBSCRIPTION_ABUSE,
+                    severity=0.95,
+                    detail="Entity matches a confirmed prior subscription abuse marker",
+                    evidence={
+                        "prior_abuse_flag": event.prior_abuse_flag,
+                        "account_marked": event.account_id in markers,
+                    },
+                )
+            )
+        return signals
