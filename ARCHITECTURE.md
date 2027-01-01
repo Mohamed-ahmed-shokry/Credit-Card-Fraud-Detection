@@ -1229,6 +1229,24 @@ flowchart LR
 - **Store, EventBus, API & CLI**: `RefundFraudStore` maintains thread-safe event, assessment, hold, and confirmed-fraud marker ledgers with capacity eviction and JSON persistence; `RefundFraudDefenseEngine` escalates `HIGH`/`CRITICAL` events to `CaseManager` and emits `REFUND_EVALUATED`, `REFUND_ABUSE_DETECTED`, `REFUND_HELD`, and `REFUND_HOLD_RESOLVED`; FastAPI exposes `/v1/refunds/*` endpoints and Prometheus counters (`fraud_refund_evaluations_total`, `fraud_refund_signals_total`, `fraud_refund_holds_total`); Typer CLI exposes `refund-evaluate`, `refund-hold-resolve`, and `refund-summary`.
 
 
+## Refund & Return ↔ First-Party / Merchant / ATO Bridge Correlation (Phase 68)
+
+Phase 68 connects `RefundFraudDefenseEngine` directly into `UnifiedRiskOrchestrator` and `CrossEngineAutomationBridge` over `EventBus` (mirroring Phases 58, 60, 62, 64, and 66):
+
+```mermaid
+flowchart LR
+    RF["RefundFraudDefenseEngine"] -->|"REFUND_ABUSE_DETECTED /\nREFUND_HELD"| Bridge["CrossEngineAutomationBridge\n(Cooldown & Zero-Recursion Guard)"]
+    Bridge -->|"RiskDomain.REFUND_FRAUD +\nRiskDomain.FIRST_PARTY"| Orch["UnifiedRiskOrchestrator\n(REFUND_TO_FIRST_PARTY_ABUSE_RING)"]
+    Bridge -->|"Protective Refund Hold"| Store["RefundFraudStore"]
+    Orch -->|"HIGH / CRITICAL"| SOAR["SoarEngine\n(Containment Playbooks)"]
+    Bridge --> API["POST /v1/automation/correlate-refund\nfraud_automation_bridge_refund_correlations_total"]
+    Bridge --> CLI["automation-correlate-refund\nautomation-summary"]
+```
+
+- **Orchestrator**: Adds `RiskDomain.REFUND_FRAUD` (weight `1.10`) and `CrossSignalPattern.REFUND_TO_FIRST_PARTY_ABUSE_RING` (`refund_fraud >= thr` combined with elevated `first_party`, `transaction`, or `ato`).
+- **Automation Bridge**: Adds `BridgeRuleAction.CORRELATE_REFUND_ABUSE_RING`, `BridgePolicy.auto_forward_refund_signals` / `auto_hold_refunds`, `refund_correlations_count` summary tracking, `refund_engine` wiring, EventBus subscriptions (total `16`), and `correlate_refund_incident(...)`.
+
+
 ## Extension guidance
 
 

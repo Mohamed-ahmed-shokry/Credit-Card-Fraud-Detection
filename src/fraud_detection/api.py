@@ -2847,6 +2847,8 @@ class AutomationPolicyRequest(BaseModel):
     auto_hold_bnpl_plans: bool = True
     auto_forward_gift_card_signals: bool = True
     auto_freeze_gift_cards: bool = True
+    auto_forward_refund_signals: bool = True
+    auto_hold_refunds: bool = True
     min_soar_risk_level: UnifiedRiskLevel = UnifiedRiskLevel.HIGH
     cooldown_seconds: int = Field(default=300, ge=0)
 
@@ -2872,6 +2874,19 @@ class AutomationGiftCardCorrelateRequest(BaseModel):
     card_id: str = Field(default="unknown", min_length=1)
     merchant_id: str = Field(default="unknown", min_length=1)
     amount: float = Field(default=0.0, ge=0.0)
+    risk_score: float = Field(default=0.88, ge=0.0, le=1.0)
+    tenant_id: str = Field(default="default", min_length=1)
+
+
+class AutomationRefundCorrelateRequest(BaseModel):
+    """Request payload for manually correlating refund abuse risk with Orchestrator/SOAR."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    account_id: str = Field(..., min_length=1)
+    order_id: str = Field(default="unknown", min_length=1)
+    merchant_id: str = Field(default="unknown", min_length=1)
+    refund_amount: float = Field(default=0.0, ge=0.0)
     risk_score: float = Field(default=0.88, ge=0.0, le=1.0)
     tenant_id: str = Field(default="default", min_length=1)
 
@@ -4246,6 +4261,12 @@ def create_app(
         ["tenant_id"],
         registry=metrics_registry,
     )
+    automation_bridge_refund_correlations_counter = Counter(
+        "fraud_automation_bridge_refund_correlations_total",
+        "Total refund abuse to first-party ring correlations executed by the bridge.",
+        ["tenant_id"],
+        registry=metrics_registry,
+    )
     app_scam_evaluations_counter = Counter(
         "fraud_app_scam_evaluations_total",
         "Total Authorized Push Payment (APP) scam evaluations performed.",
@@ -5028,6 +5049,7 @@ def create_app(
             promo_abuse_engine=resolved_promo_abuse_engine,
             bnpl_engine=resolved_bnpl_engine,
             gift_card_engine=resolved_gift_card_engine,
+            refund_engine=resolved_refund_engine,
         )
         resolved_automation_bridge.attach()
         application.state.automation_bridge = resolved_automation_bridge
@@ -5054,6 +5076,9 @@ def create_app(
         )
         application.state.automation_bridge_gift_card_correlations_counter = (
             automation_bridge_gift_card_correlations_counter
+        )
+        application.state.automation_bridge_refund_correlations_counter = (
+            automation_bridge_refund_correlations_counter
         )
         resolved_app_scam_engine = app_scam_engine or AppScamDefenseEngine(
             case_manager=application.state.case_manager,
@@ -10548,6 +10573,17 @@ def create_app(
             )
             if gc_corr_c is not None:
                 gc_corr_c.labels(tenant_id=record.tenant_id).inc()
+        if (
+            BridgeRuleAction(record.action) is BridgeRuleAction.CORRELATE_REFUND_ABUSE_RING
+            and BridgeDispatchStatus(record.status) is BridgeDispatchStatus.EXECUTED
+        ):
+            rf_corr_c = getattr(
+                request.app.state,
+                "automation_bridge_refund_correlations_counter",
+                None,
+            )
+            if rf_corr_c is not None:
+                rf_corr_c.labels(tenant_id=record.tenant_id).inc()
 
     @application.get(
         "/v1/automation/status",
@@ -10772,6 +10808,37 @@ def create_app(
             risk_score=payload.risk_score,
             tenant_id=payload.tenant_id,
             source_event_type="api.manual_gift_card_correlation",
+        )
+        _record_automation_metrics(request, record)
+        return _automation_dispatch_to_response(record)
+
+    @application.post(
+        "/v1/automation/correlate-refund",
+        response_model=AutomationDispatchResponse,
+        responses={500: {"description": "Automation bridge not initialized."}},
+        tags=["automation_bridge"],
+    )
+    async def automation_correlate_refund_endpoint(
+        payload: AutomationRefundCorrelateRequest,
+        request: Request,
+    ) -> AutomationDispatchResponse | JSONResponse:
+        """Correlate refund abuse risk with refund hold, Orchestrator, and SOAR."""
+        bridge: CrossEngineAutomationBridge | None = getattr(
+            request.app.state, "automation_bridge", None
+        )
+        if bridge is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Automation bridge not initialized."},
+            )
+        record = bridge.correlate_refund_incident(
+            account_id=payload.account_id,
+            order_id=payload.order_id,
+            merchant_id=payload.merchant_id,
+            refund_amount=payload.refund_amount,
+            risk_score=payload.risk_score,
+            tenant_id=payload.tenant_id,
+            source_event_type="api.manual_refund_correlation",
         )
         _record_automation_metrics(request, record)
         return _automation_dispatch_to_response(record)

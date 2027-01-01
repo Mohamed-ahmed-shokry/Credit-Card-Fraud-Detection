@@ -43,6 +43,11 @@ from fraud_detection.promo_abuse import (
     LoyaltyWalletFreeze,
     PromoAbuseDefenseEngine,
 )
+from fraud_detection.refund_fraud import (
+    RefundFraudDefenseEngine,
+    RefundHoldRecord,
+    RefundHoldStatus,
+)
 from fraud_detection.risk_orchestrator import (
     CrossSignalPattern,
     DomainRiskSignal,
@@ -79,6 +84,7 @@ class BridgeRuleAction(StrEnum):
     CORRELATE_PROMO_ABUSE_RING = "correlate_promo_abuse_ring"
     CORRELATE_BNPL_FPD_RING = "correlate_bnpl_fpd_ring"
     CORRELATE_GIFT_CARD_CASHOUT_RING = "correlate_gift_card_cashout_ring"
+    CORRELATE_REFUND_ABUSE_RING = "correlate_refund_abuse_ring"
 
 
 class BridgeDispatchStatus(StrEnum):
@@ -108,6 +114,8 @@ class BridgePolicy:
     auto_hold_bnpl_plans: bool = True
     auto_forward_gift_card_signals: bool = True
     auto_freeze_gift_cards: bool = True
+    auto_forward_refund_signals: bool = True
+    auto_hold_refunds: bool = True
     min_soar_risk_level: UnifiedRiskLevel | str = UnifiedRiskLevel.HIGH
     cooldown_seconds: int = 300
 
@@ -132,6 +140,8 @@ class BridgePolicy:
             "auto_hold_bnpl_plans": self.auto_hold_bnpl_plans,
             "auto_forward_gift_card_signals": self.auto_forward_gift_card_signals,
             "auto_freeze_gift_cards": self.auto_freeze_gift_cards,
+            "auto_forward_refund_signals": self.auto_forward_refund_signals,
+            "auto_hold_refunds": self.auto_hold_refunds,
             "min_soar_risk_level": UnifiedRiskLevel(self.min_soar_risk_level).value,
             "cooldown_seconds": self.cooldown_seconds,
         }
@@ -163,6 +173,8 @@ class BridgePolicy:
                 payload.get("auto_forward_gift_card_signals", True)
             ),
             auto_freeze_gift_cards=bool(payload.get("auto_freeze_gift_cards", True)),
+            auto_forward_refund_signals=bool(payload.get("auto_forward_refund_signals", True)),
+            auto_hold_refunds=bool(payload.get("auto_hold_refunds", True)),
             min_soar_risk_level=UnifiedRiskLevel(
                 str(payload.get("min_soar_risk_level", "high")).lower()
             ),
@@ -358,6 +370,12 @@ class AutomationBridgeStore:
                 if BridgeRuleAction(rec.action) is BridgeRuleAction.CORRELATE_GIFT_CARD_CASHOUT_RING
                 and BridgeDispatchStatus(rec.status) is BridgeDispatchStatus.EXECUTED
             )
+            refund_correlations = sum(
+                1
+                for rec in self._dispatches.values()
+                if BridgeRuleAction(rec.action) is BridgeRuleAction.CORRELATE_REFUND_ABUSE_RING
+                and BridgeDispatchStatus(rec.status) is BridgeDispatchStatus.EXECUTED
+            )
             return {
                 "dispatch_count": len(self._dispatches),
                 "soar_triggered_count": soar_triggered,
@@ -367,6 +385,7 @@ class AutomationBridgeStore:
                 "promo_abuse_correlations_count": promo_abuse_correlations,
                 "bnpl_correlations_count": bnpl_correlations,
                 "gift_card_correlations_count": gift_card_correlations,
+                "refund_correlations_count": refund_correlations,
                 "by_status": by_status,
                 "by_action": by_action,
             }
@@ -424,6 +443,7 @@ class CrossEngineAutomationBridge:
         promo_abuse_engine: PromoAbuseDefenseEngine | None = None,
         bnpl_engine: BnplFraudDefenseEngine | None = None,
         gift_card_engine: GiftCardFraudDefenseEngine | None = None,
+        refund_engine: RefundFraudDefenseEngine | None = None,
         policy: BridgePolicy | None = None,
         store: AutomationBridgeStore | None = None,
     ) -> None:
@@ -436,6 +456,7 @@ class CrossEngineAutomationBridge:
         self.promo_abuse_engine = promo_abuse_engine
         self.bnpl_engine = bnpl_engine
         self.gift_card_engine = gift_card_engine
+        self.refund_engine = refund_engine
         self.policy = policy or BridgePolicy()
         self.store = store or AutomationBridgeStore()
         self._lock = threading.RLock()
@@ -467,6 +488,8 @@ class CrossEngineAutomationBridge:
                 EventType.BNPL_PLAN_HELD,
                 EventType.GIFT_CARD_ABUSE_DETECTED,
                 EventType.GIFT_CARD_FROZEN,
+                EventType.REFUND_ABUSE_DETECTED,
+                EventType.REFUND_HELD,
             )
             for ev_type in watched:
                 tok = self.event_bus.subscribe(self._on_event, event_type=ev_type)
@@ -780,6 +803,11 @@ class CrossEngineAutomationBridge:
                 EventType.GIFT_CARD_FROZEN,
             }:
                 return self._handle_gift_card_event(event, reference_time=now)
+            if event.event_type in {
+                EventType.REFUND_ABUSE_DETECTED,
+                EventType.REFUND_HELD,
+            }:
+                return self._handle_refund_event(event, reference_time=now)
             return None
 
     def _handle_app_scam_event(
@@ -1809,6 +1837,221 @@ class CrossEngineAutomationBridge:
                         "merchant_id": merchant_id,
                         "amount": float(amount),
                         "freeze_id": freeze_id,
+                        "patterns_detected": [p.value for p in patterns],
+                    },
+                )
+                self.store.save_dispatch(record)
+                self._emit_bridge_event(record)
+                return record
+            finally:
+                self._reentrancy_depth -= 1
+
+    def _handle_refund_event(
+        self,
+        event: FraudDomainEvent,
+        *,
+        reference_time: datetime,
+    ) -> BridgeDispatchRecord | None:
+        account_id = str(event.payload.get("account_id", "")).strip()
+        if not account_id:
+            return None
+        order_id = str(event.payload.get("order_id", "") or "unknown")
+        merchant_id = str(event.payload.get("merchant_id", "") or "unknown")
+        raw_amount = event.payload.get("refund_amount", 0.0)
+        refund_amount = float(raw_amount) if isinstance(raw_amount, (int, float)) else 0.0
+        raw_score = event.payload.get("risk_score")
+        risk_score = float(raw_score) if isinstance(raw_score, (int, float)) else 0.88
+        return self.correlate_refund_incident(
+            account_id=account_id,
+            order_id=order_id,
+            merchant_id=merchant_id,
+            refund_amount=refund_amount,
+            risk_score=risk_score,
+            tenant_id=event.tenant_id,
+            source_event_id=event.event_id,
+            source_event_type=event.event_type.value,
+            reference_time=reference_time,
+        )
+
+    def correlate_refund_incident(
+        self,
+        *,
+        account_id: str,
+        order_id: str = "unknown",
+        merchant_id: str = "unknown",
+        refund_amount: float = 0.0,
+        risk_score: float = 0.88,
+        tenant_id: str = "default",
+        source_event_id: str | None = None,
+        source_event_type: str = "manual",
+        reference_time: datetime | None = None,
+    ) -> BridgeDispatchRecord:
+        """Correlate refund abuse risk with Orchestrator, refund hold, and SOAR."""
+        now = reference_time or datetime.now(UTC)
+        action = BridgeRuleAction.CORRELATE_REFUND_ABUSE_RING
+        with self._lock:
+            if not self.policy.enabled:
+                skipped = BridgeDispatchRecord(
+                    entity_id=account_id,
+                    tenant_id=tenant_id,
+                    action=action,
+                    status=BridgeDispatchStatus.SKIPPED_DISABLED,
+                    source_event_id=source_event_id,
+                    source_event_type=source_event_type,
+                    detail="Automation bridge is currently paused/disabled",
+                    dispatched_at=now.isoformat(),
+                )
+                self.store.save_dispatch(skipped)
+                self._emit_bridge_event(skipped)
+                return skipped
+
+            if self.store.is_in_cooldown(
+                tenant_id=tenant_id,
+                entity_id=account_id,
+                action=action,
+                cooldown_seconds=self.policy.cooldown_seconds,
+                reference_time=now,
+            ):
+                cooled = BridgeDispatchRecord(
+                    entity_id=account_id,
+                    tenant_id=tenant_id,
+                    action=action,
+                    status=BridgeDispatchStatus.SKIPPED_COOLDOWN,
+                    source_event_id=source_event_id,
+                    source_event_type=source_event_type,
+                    detail=(
+                        f"Account '{account_id}' is within {self.policy.cooldown_seconds}s cooldown"
+                    ),
+                    dispatched_at=now.isoformat(),
+                )
+                self.store.save_dispatch(cooled)
+                self._emit_bridge_event(cooled)
+                return cooled
+
+            self._reentrancy_depth += 1
+            try:
+                orch_sig_id: str | None = None
+                hold_id: str | None = None
+                patterns: list[CrossSignalPattern] = []
+                soar_exec_id: str | None = None
+                effective_score = max(0.0, min(1.0, float(risk_score)))
+
+                if self.policy.auto_forward_refund_signals and self.orchestrator is not None:
+                    rf_sig = DomainRiskSignal(
+                        entity_id=account_id,
+                        domain=RiskDomain.REFUND_FRAUD,
+                        score=effective_score,
+                        tenant_id=tenant_id,
+                        reason_codes=[f"refund_fraud:{merchant_id}"],
+                        metadata={
+                            "order_id": order_id,
+                            "merchant_id": merchant_id,
+                            "refund_amount": float(refund_amount),
+                        },
+                    )
+                    self.orchestrator.ingest_signal(rf_sig)
+                    orch_sig_id = rf_sig.signal_id
+                    fp_sig = DomainRiskSignal(
+                        entity_id=account_id,
+                        domain=RiskDomain.FIRST_PARTY,
+                        score=round(effective_score * 0.85, 4),
+                        tenant_id=tenant_id,
+                        reason_codes=["refund_first_party_abuse_ring_correlation"],
+                        metadata={"order_id": order_id, "merchant_id": merchant_id},
+                    )
+                    self.orchestrator.ingest_signal(fp_sig)
+
+                if self.policy.auto_hold_refunds and self.refund_engine is not None:
+                    existing_holds = [
+                        item
+                        for item in self.refund_engine.store.list_holds(
+                            tenant_id=tenant_id,
+                            status=RefundHoldStatus.ACTIVE,
+                            limit=100,
+                        )
+                        if item.order_id == order_id or item.account_id == account_id
+                    ]
+                    if existing_holds:
+                        hold_id = existing_holds[0].hold_id
+                    else:
+                        hold = RefundHoldRecord(
+                            account_id=account_id,
+                            order_id=order_id,
+                            merchant_id=merchant_id,
+                            event_id=source_event_id or f"ab_{uuid4().hex[:12]}",
+                            refund_amount=max(0.0, float(refund_amount)),
+                            reason=(
+                                f"Bridge protective hold for refund abuse risk "
+                                f"(order={order_id}, merchant={merchant_id}, "
+                                f"score={effective_score:.2f})"
+                            ),
+                            tenant_id=tenant_id,
+                        )
+                        self.refund_engine.store.record_hold(hold)
+                        hold_id = hold.hold_id
+
+                risk_level = (
+                    UnifiedRiskLevel.CRITICAL if effective_score >= 0.85 else UnifiedRiskLevel.HIGH
+                )
+                if self.orchestrator is not None and self.policy.auto_forward_refund_signals:
+                    unified = self.orchestrator.evaluate_entity(
+                        account_id,
+                        tenant_id=tenant_id,
+                        reference_time=now,
+                    )
+                    patterns = list(unified.patterns_detected)
+                    effective_score = max(effective_score, unified.composite_score)
+                    risk_level = unified.risk_level
+
+                min_rank = _RISK_ORDER[UnifiedRiskLevel(self.policy.min_soar_risk_level)]
+                if (
+                    self.policy.auto_trigger_soar
+                    and self.soar_engine is not None
+                    and _RISK_ORDER[risk_level] >= min_rank
+                ):
+                    soar_assessment = UnifiedRiskAssessment(
+                        assessment_id=source_event_id or f"ora_{uuid4().hex[:12]}",
+                        entity_id=account_id,
+                        tenant_id=tenant_id,
+                        composite_score=effective_score,
+                        risk_level=risk_level,
+                        action=OrchestratorAction.BLOCK_AND_ESCALATE,
+                        patterns_detected=patterns
+                        or [CrossSignalPattern.REFUND_TO_FIRST_PARTY_ABUSE_RING],
+                    )
+                    soar_rec = self.soar_engine.execute_for_assessment(
+                        soar_assessment,
+                        reference_time=now,
+                    )
+                    soar_exec_id = soar_rec.execution_id
+
+                self.store.record_cooldown(
+                    tenant_id=tenant_id,
+                    entity_id=account_id,
+                    action=action,
+                    reference_time=now,
+                )
+                record = BridgeDispatchRecord(
+                    entity_id=account_id,
+                    tenant_id=tenant_id,
+                    action=action,
+                    status=BridgeDispatchStatus.EXECUTED,
+                    source_event_id=source_event_id,
+                    source_event_type=source_event_type,
+                    soar_execution_id=soar_exec_id,
+                    orchestrator_signal_id=orch_sig_id,
+                    detail=(
+                        f"Refund abuse (order={order_id}, merchant={merchant_id}) correlated "
+                        f"to account '{account_id}': SOAR={soar_exec_id or 'none'}, "
+                        f"hold={hold_id or 'none'}"
+                    ),
+                    dispatched_at=now.isoformat(),
+                    metadata={
+                        "account_id": account_id,
+                        "order_id": order_id,
+                        "merchant_id": merchant_id,
+                        "refund_amount": float(refund_amount),
+                        "hold_id": hold_id,
                         "patterns_detected": [p.value for p in patterns],
                     },
                 )

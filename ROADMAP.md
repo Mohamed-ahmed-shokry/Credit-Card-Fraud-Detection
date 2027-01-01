@@ -3835,7 +3835,53 @@ Build an in-process, zero-dependency `RefundFraudDefenseEngine` (`src/fraud_dete
 - Task 8: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`) and verify Completion Gate with 100% Green CI.
 
 ### Micro-Commits
-- `108438f`..`cc32abc`: Defined Phase 67 roadmap and progress record, implemented `src/fraud_detection/refund_fraud.py` (`RefundMethod`, `RefundActionType`, `RefundSignalType`, `RefundRiskLevel`, `RefundDefenseAction`, `RefundHoldStatus`, `RefundEvent`, `RefundRiskSignal`, `RefundHoldRecord`, `RefundAssessment`, `ExcessiveReturnAnalyzer`, `PayoutMismatchAnalyzer`, `CollusionAndGhostRefundAnalyzer`, `RefundFraudStore`, `RefundFraudDefenseEngine`), registered `REFUND_EVALUATED` / `REFUND_ABUSE_DETECTED` / `REFUND_HELD` / `REFUND_HOLD_RESOLVED` in `events.py`, wired `/v1/refunds/*` REST endpoints and Prometheus counters in `api.py`, added `refund-evaluate` / `refund-hold-resolve` / `refund-summary` CLI commands in `cli.py`, added unit/API/CLI tests (`tests/test_refund_fraud.py`, `tests/test_api.py`, `tests/test_cli.py`), updated `ARCHITECTURE.md` and `README.md`, and verified full local CI (`1337 passed`, `97.35%` total branch coverage, `refund_fraud.py` at `99%`, `pip_audit` 0 vulnerabilities, `mypy` 0 issues across 46 source files).
+- `108438f`..`cc32abc`: Defined Phase 67 roadmap and progress record, implemented `src/fraud_detection/refund_fraud.py` (`RefundMethod`, `RefundActionType`, `RefundSignalType`, `RefundRiskLevel`, `RefundDefenseAction`, `RefundHoldStatus`, `RefundEvent`, `RefundRiskSignal`, `RefundHoldRecord`, `RefundAssessment`, `ExcessiveReturnAnalyzer`, `PayoutMismatchAnalyzer`, `CollusionAndGhostRefundAnalyzer`, `RefundFraudStore`, `RefundFraudDefenseEngine`), registered `REFUND_EVALUATED` / `REFUND_ABUSE_DETECTED` / `REFUND_HELD` / `REFUND_HOLD_RESOLVED` in `events.py`, wired `/v1/refunds/*` REST endpoints and Prometheus counters in `api.py`, added `refund-evaluate` / `refund-hold-resolve` / `refund-summary` CLI commands in `cli.py`, added unit/API/CLI tests (`tests/test_refund_fraud.py`, `tests/test_api.py`, `tests/test_cli.py`), updated `ARCHITECTURE.md` and `README.md`, and verified full local CI (`1337 passed`, `97.35%` total branch coverage, `refund_fraud.py` at `99%`, `pip_audit` 0 vulnerabilities, `mypy` 0 issues across 46 source files) and 100% green remote GitHub Actions CI (run `53042889245`, Draft PR #52).
+
+
+## Phase 68 — Refund & Return ↔ First-Party / Merchant / ATO Cross-Engine Automation Bridge Integration
+
+### Status: Completed
+
+### Objective & Demonstrable Outcome
+
+Integrate the Phase 67 `RefundFraudDefenseEngine` into `UnifiedRiskOrchestrator` and `CrossEngineAutomationBridge` (mirroring Phases 58, 60, 62, 64, and 66) so high-risk wardrobing, return-to-different-card, ghost refund, and employee collusion events automatically correlate into `REFUND_TO_FIRST_PARTY_ABUSE_RING` orchestrator assessments, reversible protective refund holds, and SOAR containment playbooks via `EventBus`, REST API, and CLI.
+
+### Scope
+
+1. **Unified Risk Orchestrator (`src/fraud_detection/risk_orchestrator.py`)**:
+   - Add `RiskDomain.REFUND_FRAUD` (weight `1.10`) and `CrossSignalPattern.REFUND_TO_FIRST_PARTY_ABUSE_RING` (`refund_fraud >= thr` combined with elevated `first_party`, `merchant`, or `ato`).
+2. **Cross-Engine Automation Bridge (`src/fraud_detection/automation_bridge.py`)**:
+   - Add `BridgeRuleAction.CORRELATE_REFUND_ABUSE_RING`.
+   - Extend `BridgePolicy` with `auto_forward_refund_signals` and `auto_hold_refunds`.
+   - Track `refund_correlations_count` in `AutomationBridgeStore.summary()`.
+   - Wire `refund_engine`, subscribe to `REFUND_ABUSE_DETECTED` and `REFUND_HELD` (total `16` EventBus subscriptions), and add `_handle_refund_event` / `correlate_refund_incident(...)`.
+3. **REST API & Metrics (`src/fraud_detection/api.py`)**:
+   - Wire `refund_engine` into `CrossEngineAutomationBridge` in `create_app`.
+   - Extend `AutomationPolicyRequest` with refund toggles, add `POST /v1/automation/correlate-refund`, and record `fraud_automation_bridge_refund_correlations_total`.
+4. **CLI Workflows (`src/fraud_detection/cli.py`)**:
+   - Wire `RefundFraudDefenseEngine` into `_load_automation_state`, add `automation-correlate-refund` command, and surface `Refund Corr.` in `automation-summary`.
+5. **Documentation**:
+   - Update `ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, and `docs/PROGRESS.md`.
+
+### Acceptance Criteria
+
+1. **AC-1 (Orchestrator Domain & Pattern)**: `RiskDomain.REFUND_FRAUD` and `CrossSignalPattern.REFUND_TO_FIRST_PARTY_ABUSE_RING` are detected and scored in `tests/test_risk_orchestrator.py`.
+2. **AC-2 (Automation Bridge Correlation & EventBus)**: `CrossEngineAutomationBridge` correlates `REFUND_ABUSE_DETECTED` / `REFUND_HELD` events and explicit `correlate_refund_incident(...)` calls into protective refund holds, Orchestrator assessments, and SOAR containment playbooks with cooldown and recursion safety in `tests/test_automation_bridge.py`.
+3. **AC-3 (REST API & Metrics)**: `POST /v1/automation/correlate-refund`, policy toggles, and `fraud_automation_bridge_refund_correlations_total` work end to end in `tests/test_api.py`.
+4. **AC-4 (CLI Workflows)**: `automation-correlate-refund` and `automation-summary` work end to end in `tests/test_cli.py` and live `fraud-detect.exe` execution.
+5. **AC-5 (All CI-Parity Checks & Remote CI Green)**: All local CI-parity checks (`ruff format --check src tests`, `ruff check src tests`, `mypy src`, `pip_audit --skip-editable`, `pytest --cov=fraud_detection --cov-report=term-missing`, `python -m build`, `twine check dist/*`) and remote CI workflow runs pass 100%.
+
+### Micro-Task Breakdown
+
+- Task 1: Define Phase 68 roadmap & initialize `docs/PROGRESS.md`.
+- Task 2: Add `RiskDomain.REFUND_FRAUD` and `CrossSignalPattern.REFUND_TO_FIRST_PARTY_ABUSE_RING` in `src/fraud_detection/risk_orchestrator.py` + unit tests in `tests/test_risk_orchestrator.py`.
+- Task 3: Extend `BridgeRuleAction`, `BridgePolicy`, `AutomationBridgeStore`, and `CrossEngineAutomationBridge` in `src/fraud_detection/automation_bridge.py` + unit tests in `tests/test_automation_bridge.py`.
+- Task 4: Wire `refund_engine` into `CrossEngineAutomationBridge`, add `POST /v1/automation/correlate-refund`, policy flags, and Prometheus counter in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
+- Task 5: Add `automation-correlate-refund` CLI command and `automation-summary` correlation output in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
+- Task 6: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`) and verify Completion Gate with 100% Green CI.
+
+### Micro-Commits
+- `b7189ca`..`50fee4f`: Defined Phase 68 roadmap and progress record, added `RiskDomain.REFUND_FRAUD` (weight `1.10`) and `CrossSignalPattern.REFUND_TO_FIRST_PARTY_ABUSE_RING` in `risk_orchestrator.py`, extended `CrossEngineAutomationBridge` (`BridgeRuleAction.CORRELATE_REFUND_ABUSE_RING`, `BridgePolicy` refund toggles, `refund_correlations_count`, `refund_engine` wiring, EventBus subscriptions totaling `16`, `_handle_refund_event`, and `correlate_refund_incident`), wired `POST /v1/automation/correlate-refund` and `fraud_automation_bridge_refund_correlations_total` in `api.py`, added `automation-correlate-refund` and `Refund Corr.` summary output in `cli.py`, added unit/API/CLI tests, updated `ARCHITECTURE.md` and `README.md`, and verified full local CI (`1341 passed`, `97.36%` total branch coverage, `build` + `twine check` passed).
 
 
 ## Contributing to the roadmap
