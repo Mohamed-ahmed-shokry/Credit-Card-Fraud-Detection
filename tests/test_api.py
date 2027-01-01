@@ -8744,3 +8744,120 @@ def test_automation_bridge_refund_correlation_api(
             json={"account_id": "a-missing"},
         )
         assert err.status_code == 500
+
+
+def test_subscription_endpoints_end_to_end(api_context: tuple[Path, Any, Path]) -> None:
+    _, model, _ = api_context
+    app = create_app(model=model)
+    with TestClient(app) as client:
+        # 1. Low-risk paid signup allowed
+        low = client.post(
+            "/v1/subscriptions/evaluate",
+            json={
+                "account_id": "acct-sub-ok",
+                "subscription_id": "sub-ok",
+                "merchant_id": "merch-sub-1",
+                "amount": 29.0,
+                "action_type": "paid_signup",
+                "plan_tier": "pro",
+                "tenant_id": "tenant-sub",
+            },
+        )
+        assert low.status_code == 200
+        assert low.json()["risk_level"] == "low"
+        assert low.json()["defense_action"] == "allow"
+        assert low.json()["freeze_id"] is None
+
+        # 2. Critical trial abuse with prior flag triggers freeze + case
+        high = client.post(
+            "/v1/subscriptions/evaluate",
+            json={
+                "account_id": "acct-sub-bad",
+                "subscription_id": "sub-bad",
+                "merchant_id": "merch-sub-1",
+                "amount": 99.0,
+                "action_type": "trial_signup",
+                "plan_tier": "free_trial",
+                "is_virtual_or_prepaid_card": True,
+                "prior_abuse_flag": True,
+                "tenant_id": "tenant-sub",
+            },
+        )
+        assert high.status_code == 200
+        high_body = high.json()
+        assert high_body["risk_level"] == "critical"
+        assert high_body["freeze_id"] is not None
+        assert high_body["case_id"] is not None
+        freeze_id = high_body["freeze_id"]
+
+        # 3. List assessments and freezes
+        assessments = client.get("/v1/subscriptions/assessments?tenant_id=tenant-sub")
+        assert assessments.status_code == 200
+        assert assessments.json()["total"] == 2
+
+        freezes = client.get("/v1/subscriptions/freezes?tenant_id=tenant-sub&status=active")
+        assert freezes.status_code == 200
+        assert freezes.json()["total"] == 1
+
+        # 4. Resolve freeze (404, 400, 200)
+        assert (
+            client.post(
+                "/v1/subscriptions/freezes/subf_missing/resolve",
+                json={"outcome": "released"},
+            ).status_code
+            == 404
+        )
+        assert (
+            client.post(
+                f"/v1/subscriptions/freezes/{freeze_id}/resolve",
+                json={"outcome": "active"},
+            ).status_code
+            == 400
+        )
+        resolved = client.post(
+            f"/v1/subscriptions/freezes/{freeze_id}/resolve",
+            json={"outcome": "confirmed_abuse_revoked", "note": "Trial farm confirmed"},
+        )
+        assert resolved.status_code == 200
+        assert resolved.json()["status"] == "confirmed_abuse_revoked"
+
+        # 5. Summary metrics & Prometheus counters
+        summary = client.get("/v1/subscriptions/metrics?tenant_id=tenant-sub")
+        assert summary.status_code == 200
+        assert summary.json()["status"] == "operational"
+        assert summary.json()["total_assessments"] == 2
+        assert summary.json()["total_freezes"] == 1
+        assert summary.json()["active_freezes"] == 0
+
+        prom = client.get("/metrics")
+        assert prom.status_code == 200
+        assert "fraud_subscription_evaluations_total" in prom.text
+        assert "fraud_subscription_signals_total" in prom.text
+        assert "fraud_subscription_freezes_total" in prom.text
+
+        # 6. Uninitialized engine branches
+        app.state.subscription_engine = None
+        assert (
+            client.post(
+                "/v1/subscriptions/evaluate",
+                json={
+                    "account_id": "a",
+                    "subscription_id": "s",
+                    "merchant_id": "m",
+                    "amount": 10.0,
+                },
+            ).status_code
+            == 500
+        )
+        assert client.get("/v1/subscriptions/assessments").status_code == 500
+        assert client.get("/v1/subscriptions/freezes").status_code == 500
+        assert (
+            client.post(
+                f"/v1/subscriptions/freezes/{freeze_id}/resolve",
+                json={"outcome": "released"},
+            ).status_code
+            == 500
+        )
+        uninit = client.get("/v1/subscriptions/metrics")
+        assert uninit.status_code == 200
+        assert uninit.json()["status"] == "uninitialized"
