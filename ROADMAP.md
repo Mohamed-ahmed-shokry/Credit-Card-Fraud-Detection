@@ -3840,7 +3840,7 @@ Build an in-process, zero-dependency `RefundFraudDefenseEngine` (`src/fraud_dete
 
 ## Phase 68 — Refund & Return ↔ First-Party / Merchant / ATO Cross-Engine Automation Bridge Integration
 
-### Status: In Progress
+### Status: Completed
 
 ### Objective & Demonstrable Outcome
 
@@ -3879,6 +3879,9 @@ Integrate the Phase 67 `RefundFraudDefenseEngine` into `UnifiedRiskOrchestrator`
 - Task 4: Wire `refund_engine` into `CrossEngineAutomationBridge`, add `POST /v1/automation/correlate-refund`, policy flags, and Prometheus counter in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
 - Task 5: Add `automation-correlate-refund` CLI command and `automation-summary` correlation output in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
 - Task 6: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`) and verify Completion Gate with 100% Green CI.
+
+### Micro-Commits
+- `b7189ca`..`50fee4f`: Defined Phase 68 roadmap and progress record, added `RiskDomain.REFUND_FRAUD` (weight `1.10`) and `CrossSignalPattern.REFUND_TO_FIRST_PARTY_ABUSE_RING` in `risk_orchestrator.py`, extended `CrossEngineAutomationBridge` (`BridgeRuleAction.CORRELATE_REFUND_ABUSE_RING`, `BridgePolicy` refund toggles, `refund_correlations_count`, `refund_engine` wiring, EventBus subscriptions totaling `16`, `_handle_refund_event`, and `correlate_refund_incident`), wired `POST /v1/automation/correlate-refund` and `fraud_automation_bridge_refund_correlations_total` in `api.py`, added `automation-correlate-refund` and `Refund Corr.` summary output in `cli.py`, added unit/API/CLI tests, updated `ARCHITECTURE.md` and `README.md`, and verified full local CI (`1341 passed`, `97.36%` total branch coverage, `build` + `twine check` passed).
 
 
 ## Contributing to the roadmap
