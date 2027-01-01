@@ -159,6 +159,10 @@ class EventType(StrEnum):
     REFUND_ABUSE_DETECTED = "fraud.refund.abuse_detected"
     REFUND_HELD = "fraud.refund.held"
     REFUND_HOLD_RESOLVED = "fraud.refund.hold_resolved"
+    SUBSCRIPTION_EVALUATED = "fraud.subscription.evaluated"
+    SUBSCRIPTION_ABUSE_DETECTED = "fraud.subscription.abuse_detected"
+    SUBSCRIPTION_FROZEN = "fraud.subscription.frozen"
+    SUBSCRIPTION_FREEZE_RESOLVED = "fraud.subscription.freeze_resolved"
 
 
 class EventDeliveryStatus(StrEnum):

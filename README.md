@@ -2636,6 +2636,37 @@ FastAPI Refund Bridge Correlation REST endpoint:
 - Policy toggles on `POST /v1/automation/policy`: `auto_forward_refund_signals`, `auto_hold_refunds`.
 - Prometheus metric: `fraud_automation_bridge_refund_correlations_total`.
 
+### Subscription, Free-Trial & Recurring Billing Abuse Defense (Phase 69)
+
+```bash
+# Evaluate a subscription or free-trial signup/rebill event
+fraud-detect subscription-evaluate \
+  --account acct_sub_101 \
+  --subscription sub_909 \
+  --merchant merch_saas_1 \
+  --amount 99.0 \
+  --virtual-card \
+  --prior-abuse \
+  --format table
+
+# Resolve an active subscription freeze (released or confirmed_abuse_revoked)
+fraud-detect subscription-freeze-resolve \
+  --freeze-id subf_xxxxxxxxxxxx \
+  --outcome confirmed_abuse_revoked \
+  --note "Trial farm confirmed"
+
+# Display subscription abuse defense summary
+fraud-detect subscription-summary --format table
+```
+
+FastAPI Subscription Abuse Defense REST endpoints:
+- `POST /v1/subscriptions/evaluate`: Evaluate a subscription/trial event and place reversible freezes or escalate to `CaseManager`.
+- `GET /v1/subscriptions/assessments`: List subscription abuse assessments with optional filters.
+- `GET /v1/subscriptions/freezes`: List reversible subscription freezes.
+- `POST /v1/subscriptions/freezes/{freeze_id}/resolve`: Resolve an active subscription freeze.
+- `GET /v1/subscriptions/metrics`: Return operational summary metrics.
+- Prometheus metrics: `fraud_subscription_evaluations_total`, `fraud_subscription_signals_total`, `fraud_subscription_freezes_total`.
+
 ## Reference label-delay analysis
 
 

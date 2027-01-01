@@ -12842,3 +12842,123 @@ def test_automation_correlate_refund_and_summary_cli(tmp_path: Path) -> None:
     sum_json = runner.invoke(app, ["automation-summary", "-s", str(store_file), "-f", "json"])
     assert sum_json.exit_code == 0, sum_json.output
     assert json.loads(sum_json.stdout)["refund_correlations_count"] == 2
+
+
+def test_subscription_cli_commands_end_to_end(tmp_path: Path) -> None:
+    store_file = tmp_path / "subscription_store.json"
+
+    eval_res = runner.invoke(
+        app,
+        [
+            "subscription-evaluate",
+            "--account",
+            "acct-sub-cli",
+            "--subscription",
+            "sub-cli",
+            "--merchant",
+            "merch-sub-cli",
+            "--amount",
+            "99.0",
+            "--virtual-card",
+            "--prior-abuse",
+            "-s",
+            str(store_file),
+            "-f",
+            "json",
+        ],
+    )
+    assert eval_res.exit_code == 0, eval_res.output
+    payload = json.loads(eval_res.stdout)
+    assert payload["risk_level"] == "critical"
+    assert payload["freeze_id"] is not None
+    freeze_id = payload["freeze_id"]
+
+    low_res = runner.invoke(
+        app,
+        [
+            "subscription-evaluate",
+            "--account",
+            "acct-sub-ok",
+            "--subscription",
+            "sub-ok",
+            "--merchant",
+            "merch-sub-cli",
+            "--amount",
+            "29.0",
+            "--action",
+            "paid_signup",
+            "--tier",
+            "pro",
+            "-s",
+            str(store_file),
+            "-f",
+            "table",
+        ],
+    )
+    assert low_res.exit_code == 0, low_res.output
+    assert "Subscription Assessment" in low_res.stdout
+
+    assert (
+        runner.invoke(
+            app,
+            [
+                "subscription-evaluate",
+                "--account",
+                "a",
+                "--subscription",
+                "s",
+                "--merchant",
+                "m",
+                "--amount",
+                "-1",
+                "-s",
+                str(store_file),
+            ],
+        ).exit_code
+        == 2
+    )
+    assert (
+        runner.invoke(
+            app,
+            [
+                "subscription-freeze-resolve",
+                "--freeze-id",
+                "subf_missing",
+                "--outcome",
+                "released",
+                "-s",
+                str(store_file),
+            ],
+        ).exit_code
+        == 2
+    )
+
+    ok_res = runner.invoke(
+        app,
+        [
+            "subscription-freeze-resolve",
+            "--freeze-id",
+            freeze_id,
+            "--outcome",
+            "confirmed_abuse_revoked",
+            "--note",
+            "Trial farm confirmed",
+            "-s",
+            str(store_file),
+            "-f",
+            "table",
+        ],
+    )
+    assert ok_res.exit_code == 0, ok_res.output
+    assert "confirmed_abuse_revoked" in ok_res.stdout
+
+    sum_tbl = runner.invoke(app, ["subscription-summary", "-s", str(store_file), "-f", "table"])
+    assert sum_tbl.exit_code == 0, sum_tbl.output
+    assert "Subscription & Free-Trial Abuse Defense Summary:" in sum_tbl.stdout
+
+    sum_json = runner.invoke(app, ["subscription-summary", "-s", str(store_file), "-f", "json"])
+    assert sum_json.exit_code == 0, sum_json.output
+    data = json.loads(sum_json.stdout)
+    assert data["total_assessments"] == 2
+    assert data["total_freezes"] == 1
+    assert data["active_freezes"] == 0

@@ -310,6 +310,18 @@ from fraud_detection.soar import (
     ResponsePlaybook,
     SoarEngine,
 )
+from fraud_detection.subscription_abuse import (
+    PlanTier,
+    SubscriptionAbuseDefenseEngine,
+    SubscriptionActionType,
+    SubscriptionAssessment,
+    SubscriptionDefenseAction,
+    SubscriptionEvent,
+    SubscriptionFreezeRecord,
+    SubscriptionFreezeStatus,
+    SubscriptionRiskLevel,
+    SubscriptionSignalType,
+)
 from fraud_detection.synthetic_identity import (
     AuthorizedUserRecord,
     IdentityProfile,
@@ -3513,6 +3525,102 @@ def _refund_hold_to_response(hold: RefundHoldRecord) -> RefundHoldResponse:
     return RefundHoldResponse(**hold.to_dict())
 
 
+class SubscriptionEvaluateRequest(BaseModel):
+    """Request payload for evaluating a subscription or free-trial lifecycle event."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    account_id: str = Field(..., min_length=1)
+    subscription_id: str = Field(..., min_length=1)
+    merchant_id: str = Field(..., min_length=1)
+    amount: float = Field(..., ge=0.0)
+    action_type: SubscriptionActionType = SubscriptionActionType.TRIAL_SIGNUP
+    plan_tier: PlanTier = PlanTier.FREE_TRIAL
+    card_fingerprint: str = Field(default="")
+    email: str = Field(default="")
+    device_id: str = Field(default="")
+    ip_address: str = Field(default="")
+    is_virtual_or_prepaid_card: bool = False
+    rebill_failed: bool = False
+    prior_abuse_flag: bool = False
+    tenant_id: str = Field(default="default")
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class SubscriptionAssessmentResponse(BaseModel):
+    """Response payload for a subscription abuse assessment."""
+
+    assessment_id: str
+    event_id: str
+    account_id: str
+    subscription_id: str
+    merchant_id: str
+    action_type: str
+    plan_tier: str
+    amount: float
+    risk_score: float
+    risk_level: str
+    defense_action: str
+    signals: list[dict[str, Any]]
+    freeze_id: str | None = None
+    case_id: str | None = None
+    tenant_id: str
+    timestamp: str
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class SubscriptionAssessmentListResponse(BaseModel):
+    """Paginated list of subscription abuse assessments."""
+
+    total: int
+    assessments: list[SubscriptionAssessmentResponse]
+
+
+class SubscriptionFreezeResponse(BaseModel):
+    """Response payload for a reversible subscription freeze record."""
+
+    freeze_id: str
+    account_id: str
+    subscription_id: str
+    merchant_id: str
+    event_id: str
+    amount: float
+    reason: str
+    tenant_id: str
+    status: str
+    created_at: str
+    resolved_at: str | None = None
+    resolution_note: str = ""
+
+
+class SubscriptionFreezeListResponse(BaseModel):
+    """Paginated list of subscription freeze records."""
+
+    total: int
+    freezes: list[SubscriptionFreezeResponse]
+
+
+class SubscriptionFreezeResolveRequest(BaseModel):
+    """Request payload for resolving an active subscription freeze."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    outcome: SubscriptionFreezeStatus
+    note: str = Field(default="")
+
+
+def _subscription_assessment_to_response(
+    assessment: SubscriptionAssessment,
+) -> SubscriptionAssessmentResponse:
+    return SubscriptionAssessmentResponse(**assessment.to_dict())
+
+
+def _subscription_freeze_to_response(
+    freeze: SubscriptionFreezeRecord,
+) -> SubscriptionFreezeResponse:
+    return SubscriptionFreezeResponse(**freeze.to_dict())
+
+
 def create_app(
     *,
     model: FraudModel | None = None,
@@ -3612,6 +3720,7 @@ def create_app(
     bnpl_engine: BnplFraudDefenseEngine | None = None,
     gift_card_engine: GiftCardFraudDefenseEngine | None = None,
     refund_engine: RefundFraudDefenseEngine | None = None,
+    subscription_engine: SubscriptionAbuseDefenseEngine | None = None,
 ) -> FastAPI:
     """Create an application using an injected model or a trusted artifact path.
 
@@ -4375,6 +4484,24 @@ def create_app(
         ["tenant_id", "status"],
         registry=metrics_registry,
     )
+    subscription_evaluations_counter = Counter(
+        "fraud_subscription_evaluations_total",
+        "Total subscription and free-trial abuse evaluations performed.",
+        ["tenant_id", "risk_level", "action"],
+        registry=metrics_registry,
+    )
+    subscription_signals_counter = Counter(
+        "fraud_subscription_signals_total",
+        "Total subscription abuse signals detected by signal type.",
+        ["tenant_id", "signal_type"],
+        registry=metrics_registry,
+    )
+    subscription_freezes_counter = Counter(
+        "fraud_subscription_freezes_total",
+        "Total subscription freezes placed or resolved.",
+        ["tenant_id", "status"],
+        registry=metrics_registry,
+    )
     merchant_anomalies_counter = Counter(
         "fraud_merchant_anomalies_total",
         "Total merchant risk and chargeback anomalies detected by anomaly type.",
@@ -5039,6 +5166,14 @@ def create_app(
         application.state.refund_evaluations_counter = refund_evaluations_counter
         application.state.refund_signals_counter = refund_signals_counter
         application.state.refund_holds_counter = refund_holds_counter
+        resolved_subscription_engine = subscription_engine or SubscriptionAbuseDefenseEngine(
+            case_manager=application.state.case_manager,
+            event_bus=resolved_event_bus,
+        )
+        application.state.subscription_engine = resolved_subscription_engine
+        application.state.subscription_evaluations_counter = subscription_evaluations_counter
+        application.state.subscription_signals_counter = subscription_signals_counter
+        application.state.subscription_freezes_counter = subscription_freezes_counter
         resolved_automation_bridge = automation_bridge or CrossEngineAutomationBridge(
             event_bus=resolved_event_bus,
             orchestrator=resolved_risk_orchestrator,
@@ -12040,6 +12175,184 @@ def create_app(
         engine: RefundFraudDefenseEngine | None = getattr(request.app.state, "refund_engine", None)
         if engine is None:
             return {"status": "uninitialized", "total_assessments": 0, "total_holds": 0}
+        return {**engine.store.summary(tenant_id=tenant_id), "status": "operational"}
+
+    @application.post(
+        "/v1/subscriptions/evaluate",
+        response_model=SubscriptionAssessmentResponse,
+        responses={500: {"description": "Subscription abuse engine not initialized."}},
+        tags=["subscriptions"],
+    )
+    async def subscription_evaluate_endpoint(
+        request: Request,
+        payload: SubscriptionEvaluateRequest,
+    ) -> SubscriptionAssessmentResponse | JSONResponse:
+        """Evaluate a subscription or free-trial event for farming, cycling, or churn abuse."""
+        engine: SubscriptionAbuseDefenseEngine | None = getattr(
+            request.app.state, "subscription_engine", None
+        )
+        if engine is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Subscription abuse engine not initialized."},
+            )
+        event = SubscriptionEvent(
+            account_id=payload.account_id,
+            subscription_id=payload.subscription_id,
+            merchant_id=payload.merchant_id,
+            amount=payload.amount,
+            action_type=payload.action_type,
+            plan_tier=payload.plan_tier,
+            card_fingerprint=payload.card_fingerprint,
+            email=payload.email,
+            device_id=payload.device_id,
+            ip_address=payload.ip_address,
+            is_virtual_or_prepaid_card=payload.is_virtual_or_prepaid_card,
+            rebill_failed=payload.rebill_failed,
+            prior_abuse_flag=payload.prior_abuse_flag,
+            tenant_id=payload.tenant_id,
+            metadata=payload.metadata,
+        )
+        assessment = engine.evaluate_event(event)
+        eval_c = getattr(request.app.state, "subscription_evaluations_counter", None)
+        if eval_c is not None:
+            eval_c.labels(
+                tenant_id=assessment.tenant_id,
+                risk_level=SubscriptionRiskLevel(assessment.risk_level).value,
+                action=SubscriptionDefenseAction(assessment.defense_action).value,
+            ).inc()
+        sig_c = getattr(request.app.state, "subscription_signals_counter", None)
+        if sig_c is not None:
+            for sig in assessment.signals:
+                sig_c.labels(
+                    tenant_id=assessment.tenant_id,
+                    signal_type=SubscriptionSignalType(sig.signal_type).value,
+                ).inc()
+        freeze_c = getattr(request.app.state, "subscription_freezes_counter", None)
+        if freeze_c is not None and assessment.freeze_id is not None:
+            freeze_c.labels(
+                tenant_id=assessment.tenant_id,
+                status=SubscriptionFreezeStatus.ACTIVE.value,
+            ).inc()
+        return _subscription_assessment_to_response(assessment)
+
+    @application.get(
+        "/v1/subscriptions/assessments",
+        response_model=SubscriptionAssessmentListResponse,
+        responses={500: {"description": "Subscription abuse engine not initialized."}},
+        tags=["subscriptions"],
+    )
+    async def subscription_list_assessments_endpoint(
+        request: Request,
+        tenant_id: str | None = None,
+        account_id: str | None = None,
+        risk_level: SubscriptionRiskLevel | None = None,
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> SubscriptionAssessmentListResponse | JSONResponse:
+        """List subscription abuse assessments with optional filters."""
+        engine: SubscriptionAbuseDefenseEngine | None = getattr(
+            request.app.state, "subscription_engine", None
+        )
+        if engine is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Subscription abuse engine not initialized."},
+            )
+        items = engine.store.list_assessments(
+            tenant_id=tenant_id,
+            account_id=account_id,
+            risk_level=risk_level,
+            limit=limit,
+        )
+        return SubscriptionAssessmentListResponse(
+            total=len(items),
+            assessments=[_subscription_assessment_to_response(item) for item in items],
+        )
+
+    @application.get(
+        "/v1/subscriptions/freezes",
+        response_model=SubscriptionFreezeListResponse,
+        responses={500: {"description": "Subscription abuse engine not initialized."}},
+        tags=["subscriptions"],
+    )
+    async def subscription_list_freezes_endpoint(
+        request: Request,
+        tenant_id: str | None = None,
+        status: SubscriptionFreezeStatus | None = None,
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> SubscriptionFreezeListResponse | JSONResponse:
+        """List reversible subscription freezes."""
+        engine: SubscriptionAbuseDefenseEngine | None = getattr(
+            request.app.state, "subscription_engine", None
+        )
+        if engine is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Subscription abuse engine not initialized."},
+            )
+        items = engine.store.list_freezes(tenant_id=tenant_id, status=status, limit=limit)
+        return SubscriptionFreezeListResponse(
+            total=len(items),
+            freezes=[_subscription_freeze_to_response(item) for item in items],
+        )
+
+    @application.post(
+        "/v1/subscriptions/freezes/{freeze_id}/resolve",
+        response_model=SubscriptionFreezeResponse,
+        responses={
+            400: {"description": "Invalid resolution outcome."},
+            404: {"description": "Subscription freeze not found."},
+            500: {"description": "Subscription abuse engine not initialized."},
+        },
+        tags=["subscriptions"],
+    )
+    async def subscription_resolve_freeze_endpoint(
+        request: Request,
+        freeze_id: str,
+        payload: SubscriptionFreezeResolveRequest,
+    ) -> SubscriptionFreezeResponse | JSONResponse:
+        """Resolve an active subscription freeze."""
+        engine: SubscriptionAbuseDefenseEngine | None = getattr(
+            request.app.state, "subscription_engine", None
+        )
+        if engine is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Subscription abuse engine not initialized."},
+            )
+        try:
+            freeze = engine.resolve_freeze(
+                freeze_id,
+                outcome=payload.outcome,
+                note=payload.note,
+            )
+        except KeyError as exc:
+            return JSONResponse(status_code=404, content={"detail": str(exc)})
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"detail": str(exc)})
+        freeze_c = getattr(request.app.state, "subscription_freezes_counter", None)
+        if freeze_c is not None:
+            freeze_c.labels(
+                tenant_id=freeze.tenant_id,
+                status=SubscriptionFreezeStatus(freeze.status).value,
+            ).inc()
+        return _subscription_freeze_to_response(freeze)
+
+    @application.get(
+        "/v1/subscriptions/metrics",
+        response_model=dict[str, Any],
+        tags=["subscriptions"],
+    )
+    async def subscription_metrics_endpoint(
+        request: Request,
+        tenant_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Return operational summary metrics for the subscription abuse defense engine."""
+        engine: SubscriptionAbuseDefenseEngine | None = getattr(
+            request.app.state, "subscription_engine", None
+        )
+        if engine is None:
+            return {"status": "uninitialized", "total_assessments": 0, "total_freezes": 0}
         return {**engine.store.summary(tenant_id=tenant_id), "status": "operational"}
 
     @application.get(

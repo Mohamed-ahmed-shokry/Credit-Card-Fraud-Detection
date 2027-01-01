@@ -315,6 +315,15 @@ from fraud_detection.signing import (
     write_keypair,
 )
 from fraud_detection.soar import PlaybookRunStatus, SoarEngine, SoarStore
+from fraud_detection.subscription_abuse import (
+    PlanTier,
+    SubscriptionAbuseDefenseEngine,
+    SubscriptionAbuseStore,
+    SubscriptionActionType,
+    SubscriptionDefenseAction,
+    SubscriptionEvent,
+    SubscriptionRiskLevel,
+)
 from fraud_detection.synthetic_identity import (
     IdentityProfile,
     SifAssessment,
@@ -13187,6 +13196,144 @@ def refund_summary(
         typer.echo("Refund & Return Fraud Defense Summary:")
         typer.echo(f"  Assessments:      {summary_data['total_assessments']}")
         typer.echo(f"  Holds:            {summary_data['total_holds']}")
+        typer.echo(f"  Protected Amount: {summary_data['protected_amount']:.2f}")
+        for level_key, cnt in summary_data["by_risk_level"].items():
+            typer.echo(f"    {level_key:16s}: {cnt}")
+    else:
+        typer.echo(json.dumps(summary_data, indent=2))
+
+
+def _load_subscription_state(
+    store_file: Path,
+) -> tuple[SubscriptionAbuseDefenseEngine, SubscriptionAbuseStore]:
+    """Load persisted SubscriptionAbuseStore or create an empty store."""
+    store = (
+        SubscriptionAbuseStore.load(store_file) if store_file.exists() else SubscriptionAbuseStore()
+    )
+    return SubscriptionAbuseDefenseEngine(store=store), store
+
+
+@app.command("subscription-evaluate")
+def subscription_evaluate(
+    account_id: Annotated[str, typer.Option("--account", help="Account identifier.")],
+    subscription_id: Annotated[str, typer.Option("--subscription", help="Subscription ID.")],
+    merchant_id: Annotated[str, typer.Option("--merchant", help="Merchant identifier.")],
+    amount: Annotated[float, typer.Option("--amount", help="Subscription amount.")],
+    action_type: Annotated[
+        SubscriptionActionType, typer.Option("--action", help="Subscription action type.")
+    ] = SubscriptionActionType.TRIAL_SIGNUP,
+    plan_tier: Annotated[
+        PlanTier, typer.Option("--tier", help="Subscription plan tier.")
+    ] = PlanTier.FREE_TRIAL,
+    card_fingerprint: Annotated[str, typer.Option("--card-fp", help="Card fingerprint.")] = "",
+    email: Annotated[str, typer.Option("--email", help="Subscriber email address.")] = "",
+    device_id: Annotated[str, typer.Option("--device", help="Device identifier.")] = "",
+    ip_address: Annotated[str, typer.Option("--ip", help="Client IP address.")] = "",
+    virtual_card: Annotated[
+        bool, typer.Option("--virtual-card", help="Virtual or prepaid card flag.")
+    ] = False,
+    rebill_failed: Annotated[
+        bool, typer.Option("--rebill-failed", help="Failed re-bill attempt flag.")
+    ] = False,
+    prior_abuse: Annotated[
+        bool, typer.Option("--prior-abuse", help="Prior confirmed abuse flag.")
+    ] = False,
+    tenant_id: Annotated[
+        str, typer.Option("--tenant", "-t", help="Tenant identifier.")
+    ] = "default",
+    store_file: Annotated[
+        Path,
+        typer.Option("--store-file", "-s", help="Path to subscription abuse state JSON file."),
+    ] = Path("subscription_abuse_store.json"),
+    output_format: Annotated[
+        str, typer.Option("--format", "-f", help="Output format (table or json).")
+    ] = "table",
+) -> None:
+    """Evaluate a subscription or free-trial event for farming, cycling, or churn abuse."""
+    engine, store = _load_subscription_state(store_file)
+    try:
+        event = SubscriptionEvent(
+            account_id=account_id,
+            subscription_id=subscription_id,
+            merchant_id=merchant_id,
+            amount=amount,
+            action_type=action_type,
+            plan_tier=plan_tier,
+            card_fingerprint=card_fingerprint,
+            email=email,
+            device_id=device_id,
+            ip_address=ip_address,
+            is_virtual_or_prepaid_card=virtual_card,
+            rebill_failed=rebill_failed,
+            prior_abuse_flag=prior_abuse,
+            tenant_id=tenant_id,
+        )
+    except ValueError as exc:
+        _abort(str(exc))
+    assessment = engine.evaluate_event(event)
+    store.save(store_file)
+    if output_format.lower() == "table":
+        typer.echo(f"Subscription Assessment {assessment.assessment_id}:")
+        typer.echo(f"  Risk Score: {assessment.risk_score:.4f}")
+        typer.echo(f"  Risk Level: {SubscriptionRiskLevel(assessment.risk_level).value}")
+        typer.echo(f"  Action:     {SubscriptionDefenseAction(assessment.defense_action).value}")
+        if assessment.freeze_id:
+            typer.echo(f"  Freeze ID:  {assessment.freeze_id}")
+    else:
+        typer.echo(json.dumps(assessment.to_dict(), indent=2))
+
+
+@app.command("subscription-freeze-resolve")
+def subscription_freeze_resolve(
+    freeze_id: Annotated[str, typer.Option("--freeze-id", help="Subscription freeze ID.")],
+    outcome: Annotated[
+        str,
+        typer.Option("--outcome", help="Resolution outcome (released or confirmed_abuse_revoked)."),
+    ],
+    note: Annotated[str, typer.Option("--note", help="Audit note.")] = "",
+    store_file: Annotated[
+        Path,
+        typer.Option("--store-file", "-s", help="Path to subscription abuse state JSON file."),
+    ] = Path("subscription_abuse_store.json"),
+    output_format: Annotated[
+        str, typer.Option("--format", "-f", help="Output format (table or json).")
+    ] = "table",
+) -> None:
+    """Resolve an active subscription freeze."""
+    engine, store = _load_subscription_state(store_file)
+    try:
+        freeze = engine.resolve_freeze(freeze_id, outcome=outcome, note=note)
+    except (KeyError, ValueError) as exc:
+        _abort(str(exc))
+    store.save(store_file)
+    if output_format.lower() == "table":
+        typer.echo(f"Subscription Freeze {freeze.freeze_id}: {freeze.status}")
+        if freeze.resolution_note:
+            typer.echo(f"  Note: {freeze.resolution_note}")
+    else:
+        typer.echo(json.dumps(freeze.to_dict(), indent=2))
+
+
+@app.command("subscription-summary")
+def subscription_summary(
+    tenant_id: Annotated[
+        str | None, typer.Option("--tenant", "-t", help="Optional tenant filter.")
+    ] = None,
+    store_file: Annotated[
+        Path,
+        typer.Option("--store-file", "-s", help="Path to subscription abuse state JSON file."),
+    ] = Path("subscription_abuse_store.json"),
+    output_format: Annotated[
+        str, typer.Option("--format", "-f", help="Output format (table or json).")
+    ] = "table",
+) -> None:
+    """Display summary metrics of subscription abuse evaluations and freezes."""
+    _, store = _load_subscription_state(store_file)
+    summary_data = store.summary(tenant_id=tenant_id)
+    if output_format.lower() == "table":
+        typer.echo("Subscription & Free-Trial Abuse Defense Summary:")
+        typer.echo(f"  Assessments:      {summary_data['total_assessments']}")
+        typer.echo(f"  Freezes:          {summary_data['total_freezes']}")
         typer.echo(f"  Protected Amount: {summary_data['protected_amount']:.2f}")
         for level_key, cnt in summary_data["by_risk_level"].items():
             typer.echo(f"    {level_key:16s}: {cnt}")
