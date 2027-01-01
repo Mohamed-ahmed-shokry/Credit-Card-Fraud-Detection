@@ -49,6 +49,7 @@ class RiskDomain(StrEnum):
     PROMO_ABUSE = "promo_abuse"
     BNPL_FRAUD = "bnpl_fraud"
     GIFT_CARD_FRAUD = "gift_card_fraud"
+    REFUND_FRAUD = "refund_fraud"
     TRANSACTION = "transaction"
     CUSTOM = "custom"
 
@@ -83,6 +84,7 @@ class CrossSignalPattern(StrEnum):
     PROMO_ABUSE_TO_FIRST_PARTY_RING = "promo_abuse_to_first_party_ring"
     BNPL_STACKING_TO_SYNTHETIC_FPD_RING = "bnpl_stacking_to_synthetic_fpd_ring"
     GIFT_CARD_TO_MULE_CASHOUT_RING = "gift_card_to_mule_cashout_ring"
+    REFUND_TO_FIRST_PARTY_ABUSE_RING = "refund_to_first_party_abuse_ring"
     MULTI_VECTOR_SYNDICATE = "multi_vector_syndicate"
     ESCALATED_REPEAT_OFFENDER = "escalated_repeat_offender"
 
@@ -98,6 +100,7 @@ DEFAULT_DOMAIN_WEIGHTS: dict[str, float] = {
     RiskDomain.PROMO_ABUSE.value: 1.05,
     RiskDomain.BNPL_FRAUD.value: 1.10,
     RiskDomain.GIFT_CARD_FRAUD.value: 1.10,
+    RiskDomain.REFUND_FRAUD.value: 1.10,
     RiskDomain.TRANSACTION.value: 1.00,
     RiskDomain.CUSTOM.value: 0.90,
 }
@@ -325,6 +328,7 @@ class CrossSignalAnalyzer:
         promo_abuse = domain_scores.get(RiskDomain.PROMO_ABUSE.value, 0.0)
         bnpl_fraud = domain_scores.get(RiskDomain.BNPL_FRAUD.value, 0.0)
         gift_card_fraud = domain_scores.get(RiskDomain.GIFT_CARD_FRAUD.value, 0.0)
+        refund_fraud = domain_scores.get(RiskDomain.REFUND_FRAUD.value, 0.0)
         transaction = domain_scores.get(RiskDomain.TRANSACTION.value, 0.0)
 
         if ato >= thr and mule >= thr:
@@ -372,6 +376,12 @@ class CrossSignalAnalyzer:
             rationale.append(
                 f"Gift-card fraud ({gift_card_fraud:.2f}) + mule/AML/ATO risk "
                 f"({max(mule, aml, ato):.2f}) indicates stored-value cash-out ring"
+            )
+        if refund_fraud >= thr and (first_party >= thr or transaction >= thr or ato >= thr):
+            patterns.append(CrossSignalPattern.REFUND_TO_FIRST_PARTY_ABUSE_RING)
+            rationale.append(
+                f"Refund fraud ({refund_fraud:.2f}) + first-party/merchant/ATO risk "
+                f"({max(first_party, transaction, ato):.2f}) indicates organized return abuse ring"
             )
 
         elevated_domains = [d for d, s in domain_scores.items() if s >= thr]
