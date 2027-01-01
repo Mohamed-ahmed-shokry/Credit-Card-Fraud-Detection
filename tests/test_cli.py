@@ -12741,3 +12741,104 @@ def test_refund_cli_commands_end_to_end(tmp_path: Path) -> None:
     assert data["total_assessments"] == 2
     assert data["total_holds"] == 1
     assert data["active_holds"] == 0
+
+
+def test_automation_correlate_refund_and_summary_cli(tmp_path: Path) -> None:
+    store_file = tmp_path / "automation_refund_store.json"
+
+    # Error validation branches
+    assert (
+        runner.invoke(
+            app,
+            [
+                "automation-correlate-refund",
+                "--account",
+                "acct-err",
+                "--score",
+                "1.5",
+                "-s",
+                str(store_file),
+            ],
+        ).exit_code
+        == 2
+    )
+    assert (
+        runner.invoke(
+            app,
+            [
+                "automation-correlate-refund",
+                "--account",
+                "acct-err",
+                "--amount",
+                "-10",
+                "-s",
+                str(store_file),
+            ],
+        ).exit_code
+        == 2
+    )
+
+    # Table output on cold-start store
+    res_tbl = runner.invoke(
+        app,
+        [
+            "automation-correlate-refund",
+            "--account",
+            "acct-rf-cli-1",
+            "--order",
+            "ord-rf-cli-1",
+            "--merchant",
+            "merch-cli-1",
+            "--amount",
+            "320.0",
+            "--score",
+            "0.91",
+            "-t",
+            "tenant-rf-cli",
+            "-s",
+            str(store_file),
+            "-f",
+            "table",
+        ],
+    )
+    assert res_tbl.exit_code == 0, res_tbl.output
+    assert "correlate_refund_abuse_ring" in res_tbl.stdout
+    assert "Refund Hold:" in res_tbl.stdout
+    assert "rfh_" in res_tbl.stdout
+
+    # JSON output on warm-start store
+    res_json = runner.invoke(
+        app,
+        [
+            "automation-correlate-refund",
+            "--account",
+            "acct-rf-cli-2",
+            "--order",
+            "ord-rf-cli-2",
+            "--merchant",
+            "merch-cli-2",
+            "--amount",
+            "450.0",
+            "--score",
+            "0.89",
+            "-s",
+            str(store_file),
+            "-f",
+            "json",
+        ],
+    )
+    assert res_json.exit_code == 0, res_json.output
+    payload = json.loads(res_json.stdout)
+    assert payload["action"] == "correlate_refund_abuse_ring"
+    assert payload["status"] == "executed"
+    assert payload["metadata"]["hold_id"] is not None
+    assert "refund_to_first_party_abuse_ring" in payload["metadata"]["patterns_detected"]
+
+    # Summary reports Refund Corr. in table and JSON
+    sum_tbl = runner.invoke(app, ["automation-summary", "-s", str(store_file), "-f", "table"])
+    assert sum_tbl.exit_code == 0, sum_tbl.output
+    assert "Refund Corr.:" in sum_tbl.stdout
+
+    sum_json = runner.invoke(app, ["automation-summary", "-s", str(store_file), "-f", "json"])
+    assert sum_json.exit_code == 0, sum_json.output
+    assert json.loads(sum_json.stdout)["refund_correlations_count"] == 2
