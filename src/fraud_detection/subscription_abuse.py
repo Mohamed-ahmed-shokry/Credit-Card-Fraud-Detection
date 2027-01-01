@@ -10,9 +10,12 @@ lifecycle events to ``EventBus``.
 
 from __future__ import annotations
 
+import json
+import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -589,3 +592,183 @@ class ChurnAndPriorAbuseAnalyzer:
                 )
             )
         return signals
+
+
+class SubscriptionAbuseStore:
+    """Thread-safe bounded store with JSON persistence for subscription abuse defense."""
+
+    def __init__(self, *, max_records: int = 5000) -> None:
+        self.max_records = max(10, int(max_records))
+        self._lock = threading.RLock()
+        self._events: list[SubscriptionEvent] = []
+        self._assessments: dict[str, SubscriptionAssessment] = {}
+        self._assessment_order: list[str] = []
+        self._freezes: dict[str, SubscriptionFreezeRecord] = {}
+        self._freeze_order: list[str] = []
+        self._abuse_identifiers: set[str] = set()
+
+    def record_event(self, event: SubscriptionEvent) -> None:
+        with self._lock:
+            self._events.append(event)
+            if len(self._events) > self.max_records:
+                self._events = self._events[-self.max_records :]
+
+    def recent_events(
+        self,
+        *,
+        tenant_id: str | None = None,
+        limit: int = 1000,
+    ) -> list[SubscriptionEvent]:
+        with self._lock:
+            items = self._events
+            if tenant_id is not None:
+                items = [e for e in items if e.tenant_id == tenant_id]
+            return list(items[-max(0, int(limit)) :])
+
+    def record_assessment(self, assessment: SubscriptionAssessment) -> None:
+        with self._lock:
+            self._assessments[assessment.assessment_id] = assessment
+            self._assessment_order.append(assessment.assessment_id)
+            while len(self._assessment_order) > self.max_records:
+                evicted = self._assessment_order.pop(0)
+                self._assessments.pop(evicted, None)
+
+    def list_assessments(
+        self,
+        *,
+        tenant_id: str | None = None,
+        account_id: str | None = None,
+        risk_level: SubscriptionRiskLevel | str | None = None,
+        limit: int = 100,
+    ) -> list[SubscriptionAssessment]:
+        target_level = SubscriptionRiskLevel(str(risk_level).lower()) if risk_level else None
+        with self._lock:
+            items = [self._assessments[aid] for aid in reversed(self._assessment_order)]
+            if tenant_id is not None:
+                items = [item for item in items if item.tenant_id == tenant_id]
+            if account_id is not None:
+                items = [item for item in items if item.account_id == account_id]
+            if target_level is not None:
+                items = [
+                    item
+                    for item in items
+                    if SubscriptionRiskLevel(item.risk_level) is target_level
+                ]
+            return items[: max(0, int(limit))]
+
+    def record_freeze(self, freeze: SubscriptionFreezeRecord) -> None:
+        with self._lock:
+            self._freezes[freeze.freeze_id] = freeze
+            self._freeze_order.append(freeze.freeze_id)
+            while len(self._freeze_order) > self.max_records:
+                evicted = self._freeze_order.pop(0)
+                self._freezes.pop(evicted, None)
+
+    def get_freeze(self, freeze_id: str) -> SubscriptionFreezeRecord | None:
+        with self._lock:
+            return self._freezes.get(freeze_id)
+
+    def list_freezes(
+        self,
+        *,
+        tenant_id: str | None = None,
+        status: SubscriptionFreezeStatus | str | None = None,
+        limit: int = 100,
+    ) -> list[SubscriptionFreezeRecord]:
+        target_status = SubscriptionFreezeStatus(str(status).lower()) if status else None
+        with self._lock:
+            items = [self._freezes[fid] for fid in reversed(self._freeze_order)]
+            if tenant_id is not None:
+                items = [item for item in items if item.tenant_id == tenant_id]
+            if target_status is not None:
+                items = [
+                    item
+                    for item in items
+                    if SubscriptionFreezeStatus(item.status) is target_status
+                ]
+            return items[: max(0, int(limit))]
+
+    def mark_abuse_identifier(self, identifier: str) -> None:
+        cleaned = identifier.strip()
+        if cleaned:
+            with self._lock:
+                self._abuse_identifiers.add(cleaned)
+
+    def abuse_identifiers(self) -> set[str]:
+        with self._lock:
+            return set(self._abuse_identifiers)
+
+    def summary(self, *, tenant_id: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            assessments = [
+                self._assessments[aid]
+                for aid in self._assessment_order
+                if tenant_id is None or self._assessments[aid].tenant_id == tenant_id
+            ]
+            freezes = [
+                self._freezes[fid]
+                for fid in self._freeze_order
+                if tenant_id is None or self._freezes[fid].tenant_id == tenant_id
+            ]
+            abuse_count = len(self._abuse_identifiers)
+        by_level = {lvl.value: 0 for lvl in SubscriptionRiskLevel}
+        by_action = {act.value: 0 for act in SubscriptionDefenseAction}
+        protected = 0.0
+        for item in assessments:
+            by_level[SubscriptionRiskLevel(item.risk_level).value] += 1
+            act = SubscriptionDefenseAction(item.defense_action)
+            by_action[act.value] += 1
+            if act in {
+                SubscriptionDefenseAction.FREEZE_SUBSCRIPTION,
+                SubscriptionDefenseAction.BLOCK_AND_ESCALATE,
+            }:
+                protected += item.amount
+        freezes_by_status = {st.value: 0 for st in SubscriptionFreezeStatus}
+        for freeze in freezes:
+            freezes_by_status[SubscriptionFreezeStatus(freeze.status).value] += 1
+        return {
+            "total_assessments": len(assessments),
+            "total_freezes": len(freezes),
+            "active_freezes": freezes_by_status[SubscriptionFreezeStatus.ACTIVE.value],
+            "abuse_markers_count": abuse_count,
+            "protected_amount": round(protected, 2),
+            "by_risk_level": by_level,
+            "by_action": by_action,
+            "freezes_by_status": freezes_by_status,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "max_records": self.max_records,
+                "events": [e.to_dict() for e in self._events],
+                "assessments": [self._assessments[aid].to_dict() for aid in self._assessment_order],
+                "freezes": [self._freezes[fid].to_dict() for fid in self._freeze_order],
+                "abuse_identifiers": sorted(self._abuse_identifiers),
+            }
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> SubscriptionAbuseStore:
+        store = cls(max_records=int(payload.get("max_records", 5000)))
+        for raw_ev in payload.get("events", []):
+            store.record_event(SubscriptionEvent.from_dict(raw_ev))
+        for raw_ass in payload.get("assessments", []):
+            store.record_assessment(SubscriptionAssessment.from_dict(raw_ass))
+        for raw_freeze in payload.get("freezes", []):
+            store.record_freeze(SubscriptionFreezeRecord.from_dict(raw_freeze))
+        for ident in payload.get("abuse_identifiers", []):
+            store.mark_abuse_identifier(str(ident))
+        return store
+
+    def save(self, path: str | Path) -> Path:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
+        return target
+
+    @classmethod
+    def load(cls, path: str | Path) -> SubscriptionAbuseStore:
+        source = Path(path)
+        if not source.exists():
+            return cls()
+        return cls.from_dict(json.loads(source.read_text(encoding="utf-8")))
