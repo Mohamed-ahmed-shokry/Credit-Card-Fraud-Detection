@@ -3774,6 +3774,70 @@ Integrate the Phase 65 `GiftCardFraudDefenseEngine` into `UnifiedRiskOrchestrato
 - `f86a50b`..`9606252`: Defined Phase 66 roadmap and progress record, added `RiskDomain.GIFT_CARD_FRAUD` (weight `1.10`) and `CrossSignalPattern.GIFT_CARD_TO_MULE_CASHOUT_RING` in `risk_orchestrator.py`, extended `CrossEngineAutomationBridge` (`BridgeRuleAction.CORRELATE_GIFT_CARD_CASHOUT_RING`, `BridgePolicy` gift-card toggles, `gift_card_correlations_count`, `gift_card_engine` wiring, EventBus subscriptions totaling `14`, `_handle_gift_card_event`, and `correlate_gift_card_incident`), wired `POST /v1/automation/correlate-gift-card` and `fraud_automation_bridge_gift_card_correlations_total` in `api.py`, added `automation-correlate-gift-card` and `Gift Card Corr.` summary output in `cli.py`, added unit/API/CLI tests, updated `ARCHITECTURE.md` and `README.md`, and verified full local CI (`1328 passed`, `97.34%` total branch coverage, `build` + `twine check` passed) and 100% green remote GitHub Actions CI (run `53035158491`).
 
 
+## Phase 67 — Refund, Return & Credit-Voucher Fraud Defense Engine
+
+### Status: Completed
+
+### Objective & Demonstrable Outcome
+
+Build an in-process, zero-dependency `RefundFraudDefenseEngine` (`src/fraud_detection/refund_fraud.py`) that detects excessive/wardrobing returns, return-to-different-card payouts, phantom/ghost refund manipulation, merchant employee refund collusion, cross-account return cycling, and prior confirmed refund fraud markers. Place reversible refund holds, escalate high-risk cases to `CaseManager`, stream `REFUND_*` lifecycle events to `EventBus`, and expose full REST API (`/v1/refunds/*`), Prometheus metrics, and CLI (`refund-evaluate`, `refund-hold-resolve`, `refund-summary`) workflows.
+
+### Scope
+
+1. **Domain Models (`src/fraud_detection/refund_fraud.py`)**:
+   - Enums: `RefundMethod`, `RefundActionType`, `RefundSignalType`, `RefundRiskLevel`, `RefundDefenseAction`, `RefundHoldStatus`.
+   - Dataclasses: `RefundEvent`, `RefundRiskSignal`, `RefundHoldRecord`, `RefundAssessment`.
+2. **EventBus Registration (`src/fraud_detection/events.py`)**:
+   - Add `REFUND_EVALUATED`, `REFUND_ABUSE_DETECTED`, `REFUND_HELD`, and `REFUND_HOLD_RESOLVED`.
+3. **Analyzers, Store & Engine (`src/fraud_detection/refund_fraud.py`)**:
+   - `ExcessiveReturnAnalyzer` (wardrobing/return velocity & high refund-to-spend ratio).
+   - `PayoutMismatchAnalyzer` (return-to-different-card & cross-account return cycling).
+   - `CollusionAndGhostRefundAnalyzer` (no-receipt/ghost refunds & employee refund collusion).
+   - `RefundFraudStore` (bounded capacity, JSON persistence) and `RefundFraudDefenseEngine` (calibrated scoring, automatic reversible holds, hold resolution, `CaseManager` escalation, `EventBus` emission).
+4. **REST API & Metrics (`src/fraud_detection/api.py`)**:
+   - Wire `RefundFraudDefenseEngine` into `create_app`, add `/v1/refunds/evaluate`, `/v1/refunds/holds`, `/v1/refunds/holds/{hold_id}/resolve`, `/v1/refunds/summary`, and Prometheus counters.
+5. **CLI Workflows (`src/fraud_detection/cli.py`)**:
+   - Add `refund-evaluate`, `refund-hold-resolve`, and `refund-summary` commands.
+6. **Documentation**:
+   - Update `ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, and `docs/PROGRESS.md`.
+
+### Acceptance Criteria
+
+1. **AC-1 (Domain Enums & Models)**: `RefundEvent`, `RefundRiskSignal`, `RefundHoldRecord`, and `RefundAssessment` validate inputs and round-trip via `to_dict()` / `from_dict()` in `tests/test_refund_fraud.py`.
+2. **AC-2 (Refund Fraud Analyzers)**: `ExcessiveReturnAnalyzer`, `PayoutMismatchAnalyzer`, and `CollusionAndGhostRefundAnalyzer` accurately detect all 6 refund fraud signal types.
+3. **AC-3 (Store, Holds & Defense Engine)**: `RefundFraudStore` and `RefundFraudDefenseEngine` enforce bounded capacity eviction, JSON persistence, calibrated scoring, automatic refund holds, hold resolution, and `CaseManager` escalation.
+4. **AC-4 (EventBus Streaming)**: Lifecycle transitions emit `REFUND_EVALUATED`, `REFUND_ABUSE_DETECTED`, `REFUND_HELD`, and `REFUND_HOLD_RESOLVED` registered in `events.py`.
+5. **AC-5 (REST API & Metrics)**: `/v1/refunds/*` endpoints and Prometheus counters work end to end and are verified in `tests/test_api.py`.
+6. **AC-6 (CLI Workflows)**: `refund-evaluate`, `refund-hold-resolve`, and `refund-summary` work end to end and are verified in `tests/test_cli.py` and live `fraud-detect.exe` execution.
+7. **AC-7 (All CI-Parity Checks & Remote CI Green)**: All local CI-parity checks (`ruff format --check src tests`, `ruff check src tests`, `mypy src`, `pip_audit --skip-editable`, `pytest --cov=fraud_detection --cov-report=term-missing`, `python -m build`, `twine check dist/*`) and remote CI workflow runs pass 100%.
+
+### Validation & CI Plan
+
+- Focused unit tests: `python -m pytest tests/test_refund_fraud.py -q --no-cov`
+- API & CLI integration tests: `python -m pytest tests/test_api.py tests/test_cli.py -k "refund" -q --no-cov`
+- Full local CI parity: `ruff format --check src tests`, `ruff check src tests`, `mypy src`, `pip_audit --skip-editable`, `pytest --cov=fraud_detection --cov-report=term-missing`, `python -m build`, `twine check dist/*`
+- Remote CI: GitHub Actions `CI` workflow on `phase/refund-fraud-defense` Draft PR.
+
+### Exclusions
+
+- External payment-processor refund settlement APIs and ERP return-merchandise-authorization (RMA) webhooks (out of scope for in-process zero-dependency reference engine).
+- Cross-engine `AutomationBridge` correlation wiring (deferred to follow-up Phase 68, mirroring Phases 58, 60, 62, 64, and 66).
+
+### Micro-Task Breakdown
+
+- Task 1: Define Phase 67 roadmap & initialize `docs/PROGRESS.md`.
+- Task 2: Create `src/fraud_detection/refund_fraud.py` domain enums and data models + unit tests in `tests/test_refund_fraud.py`.
+- Task 3: Register `REFUND_*` events in `src/fraud_detection/events.py` + tests.
+- Task 4: Implement `ExcessiveReturnAnalyzer`, `PayoutMismatchAnalyzer`, and `CollusionAndGhostRefundAnalyzer` + unit tests.
+- Task 5: Implement `RefundFraudStore` and `RefundFraudDefenseEngine` + unit tests.
+- Task 6: Wire `RefundFraudDefenseEngine` into `create_app`, add `/v1/refunds/*` REST endpoints and Prometheus counters in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
+- Task 7: Add `refund-evaluate`, `refund-hold-resolve`, and `refund-summary` CLI commands in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
+- Task 8: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`) and verify Completion Gate with 100% Green CI.
+
+### Micro-Commits
+- `108438f`..`cc32abc`: Defined Phase 67 roadmap and progress record, implemented `src/fraud_detection/refund_fraud.py` (`RefundMethod`, `RefundActionType`, `RefundSignalType`, `RefundRiskLevel`, `RefundDefenseAction`, `RefundHoldStatus`, `RefundEvent`, `RefundRiskSignal`, `RefundHoldRecord`, `RefundAssessment`, `ExcessiveReturnAnalyzer`, `PayoutMismatchAnalyzer`, `CollusionAndGhostRefundAnalyzer`, `RefundFraudStore`, `RefundFraudDefenseEngine`), registered `REFUND_EVALUATED` / `REFUND_ABUSE_DETECTED` / `REFUND_HELD` / `REFUND_HOLD_RESOLVED` in `events.py`, wired `/v1/refunds/*` REST endpoints and Prometheus counters in `api.py`, added `refund-evaluate` / `refund-hold-resolve` / `refund-summary` CLI commands in `cli.py`, added unit/API/CLI tests (`tests/test_refund_fraud.py`, `tests/test_api.py`, `tests/test_cli.py`), updated `ARCHITECTURE.md` and `README.md`, and verified full local CI (`1337 passed`, `97.35%` total branch coverage, `refund_fraud.py` at `99%`, `pip_audit` 0 vulnerabilities, `mypy` 0 issues across 46 source files).
+
+
 ## Contributing to the roadmap
 
 Open an issue or a pull request that references the relevant phase item.

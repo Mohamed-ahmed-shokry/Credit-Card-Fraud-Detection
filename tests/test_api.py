@@ -8540,3 +8540,124 @@ def test_automation_bridge_gift_card_correlation_api(
             json={"account_id": "a-missing"},
         )
         assert err.status_code == 500
+
+
+def test_refund_endpoints_end_to_end(api_context: tuple[Path, Any, Path]) -> None:
+    _, model, _ = api_context
+    app = create_app(model=model)
+    with TestClient(app) as client:
+        # 1. Low-risk refund allowed
+        low = client.post(
+            "/v1/refunds/evaluate",
+            json={
+                "account_id": "acct-rf-ok",
+                "order_id": "ord-rf-ok",
+                "merchant_id": "merch-rf-1",
+                "refund_amount": 25.0,
+                "original_purchase_amount": 100.0,
+                "action_type": "partial_refund",
+                "refund_method": "original_card",
+                "tenant_id": "tenant-rf",
+            },
+        )
+        assert low.status_code == 200
+        assert low.json()["risk_level"] == "low"
+        assert low.json()["defense_action"] == "allow"
+        assert low.json()["hold_id"] is None
+
+        # 2. High/critical ghost refund with mismatched card triggers hold + case
+        high = client.post(
+            "/v1/refunds/evaluate",
+            json={
+                "account_id": "acct-rf-bad",
+                "order_id": "ord-rf-bad",
+                "merchant_id": "merch-rf-1",
+                "refund_amount": 250.0,
+                "original_purchase_amount": 250.0,
+                "action_type": "full_refund",
+                "refund_method": "different_card",
+                "original_card_fingerprint": "fp_a",
+                "payout_card_fingerprint": "fp_b",
+                "receipt_verified": False,
+                "item_returned": False,
+                "tenant_id": "tenant-rf",
+            },
+        )
+        assert high.status_code == 200
+        high_body = high.json()
+        assert high_body["risk_level"] == "critical"
+        assert high_body["hold_id"] is not None
+        assert high_body["case_id"] is not None
+        hold_id = high_body["hold_id"]
+
+        # 3. List assessments and holds
+        assessments = client.get("/v1/refunds/assessments?tenant_id=tenant-rf")
+        assert assessments.status_code == 200
+        assert assessments.json()["total"] == 2
+
+        holds = client.get("/v1/refunds/holds?tenant_id=tenant-rf&status=active")
+        assert holds.status_code == 200
+        assert holds.json()["total"] == 1
+
+        # 4. Resolve hold (404, 400, 200)
+        assert (
+            client.post(
+                "/v1/refunds/holds/rfh_missing/resolve",
+                json={"outcome": "released"},
+            ).status_code
+            == 404
+        )
+        assert (
+            client.post(
+                f"/v1/refunds/holds/{hold_id}/resolve",
+                json={"outcome": "active"},
+            ).status_code
+            == 400
+        )
+        resolved = client.post(
+            f"/v1/refunds/holds/{hold_id}/resolve",
+            json={"outcome": "confirmed_fraud_denied", "note": "Phantom refund confirmed"},
+        )
+        assert resolved.status_code == 200
+        assert resolved.json()["status"] == "confirmed_fraud_denied"
+
+        # 5. Summary metrics & Prometheus counters
+        summary = client.get("/v1/refunds/metrics?tenant_id=tenant-rf")
+        assert summary.status_code == 200
+        assert summary.json()["status"] == "operational"
+        assert summary.json()["total_assessments"] == 2
+        assert summary.json()["total_holds"] == 1
+        assert summary.json()["active_holds"] == 0
+
+        prom = client.get("/metrics")
+        assert prom.status_code == 200
+        assert "fraud_refund_evaluations_total" in prom.text
+        assert "fraud_refund_signals_total" in prom.text
+        assert "fraud_refund_holds_total" in prom.text
+
+        # 6. Uninitialized engine branches
+        app.state.refund_engine = None
+        assert (
+            client.post(
+                "/v1/refunds/evaluate",
+                json={
+                    "account_id": "a",
+                    "order_id": "o",
+                    "merchant_id": "m",
+                    "refund_amount": 10.0,
+                },
+            ).status_code
+            == 500
+        )
+        assert client.get("/v1/refunds/assessments").status_code == 500
+        assert client.get("/v1/refunds/holds").status_code == 500
+        assert (
+            client.post(
+                f"/v1/refunds/holds/{hold_id}/resolve",
+                json={"outcome": "released"},
+            ).status_code
+            == 500
+        )
+        uninit_metrics = client.get("/v1/refunds/metrics")
+        assert uninit_metrics.status_code == 200
+        assert uninit_metrics.json()["status"] == "uninitialized"
