@@ -19,6 +19,9 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from fraud_detection.cases import CaseManager, CasePriority
+from fraud_detection.events import EventBus, EventType, FraudDomainEvent
+
 
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
@@ -772,3 +775,198 @@ class SubscriptionAbuseStore:
         if not source.exists():
             return cls()
         return cls.from_dict(json.loads(source.read_text(encoding="utf-8")))
+
+
+class SubscriptionAbuseDefenseEngine:
+    """Orchestrates subscription abuse detection, freezes, CaseManager, and EventBus."""
+
+    def __init__(
+        self,
+        *,
+        store: SubscriptionAbuseStore | None = None,
+        case_manager: CaseManager | None = None,
+        event_bus: EventBus | None = None,
+        trial_analyzer: TrialFarmingAnalyzer | None = None,
+        cycling_analyzer: CardCyclingAnalyzer | None = None,
+        churn_analyzer: ChurnAndPriorAbuseAnalyzer | None = None,
+    ) -> None:
+        self.store = store or SubscriptionAbuseStore()
+        self.case_manager = case_manager
+        self.event_bus = event_bus
+        self.trial_analyzer = trial_analyzer or TrialFarmingAnalyzer()
+        self.cycling_analyzer = cycling_analyzer or CardCyclingAnalyzer()
+        self.churn_analyzer = churn_analyzer or ChurnAndPriorAbuseAnalyzer()
+
+    @staticmethod
+    def _combine_scores(signals: list[SubscriptionRiskSignal]) -> float:
+        if not signals:
+            return 0.05
+        complement = 1.0
+        for sig in signals:
+            complement *= 1.0 - _clamp(sig.severity)
+        return round(_clamp(1.0 - complement), 4)
+
+    @staticmethod
+    def route_risk_and_action(
+        risk_score: float,
+        signals: list[SubscriptionRiskSignal],
+    ) -> tuple[SubscriptionRiskLevel, SubscriptionDefenseAction]:
+        signal_types = {s.signal_type for s in signals}
+        if risk_score >= 0.85 or SubscriptionSignalType.PRIOR_SUBSCRIPTION_ABUSE in signal_types:
+            return SubscriptionRiskLevel.CRITICAL, SubscriptionDefenseAction.BLOCK_AND_ESCALATE
+        if risk_score >= 0.65:
+            return SubscriptionRiskLevel.HIGH, SubscriptionDefenseAction.FREEZE_SUBSCRIPTION
+        if risk_score >= 0.45:
+            return SubscriptionRiskLevel.MEDIUM, SubscriptionDefenseAction.DENY_FREE_TRIAL
+        if risk_score >= 0.25:
+            return SubscriptionRiskLevel.MEDIUM, SubscriptionDefenseAction.REQUIRE_CARD_VERIFICATION
+        return SubscriptionRiskLevel.LOW, SubscriptionDefenseAction.ALLOW
+
+    def _publish(
+        self,
+        event_type: EventType,
+        *,
+        tenant_id: str,
+        payload: dict[str, Any],
+    ) -> None:
+        if self.event_bus is not None:
+            self.event_bus.publish(
+                FraudDomainEvent(
+                    event_type=event_type,
+                    tenant_id=tenant_id,
+                    payload=payload,
+                )
+            )
+
+    def evaluate_event(
+        self,
+        event: SubscriptionEvent,
+        *,
+        reference_time: datetime | None = None,
+    ) -> SubscriptionAssessment:
+        now = reference_time or _parse_iso(event.timestamp)
+        history = self.store.recent_events(tenant_id=event.tenant_id)
+
+        signals: list[SubscriptionRiskSignal] = []
+        signals.extend(self.trial_analyzer.analyze(event, history, reference_time=now))
+        signals.extend(self.cycling_analyzer.analyze(event, history, reference_time=now))
+        signals.extend(
+            self.churn_analyzer.analyze(
+                event,
+                history,
+                abuse_identifiers=self.store.abuse_identifiers(),
+                reference_time=now,
+            )
+        )
+
+        risk_score = self._combine_scores(signals)
+        risk_level, defense_action = self.route_risk_and_action(risk_score, signals)
+
+        freeze_id: str | None = None
+        if defense_action in {
+            SubscriptionDefenseAction.FREEZE_SUBSCRIPTION,
+            SubscriptionDefenseAction.BLOCK_AND_ESCALATE,
+        }:
+            freeze = SubscriptionFreezeRecord(
+                account_id=event.account_id,
+                subscription_id=event.subscription_id,
+                merchant_id=event.merchant_id,
+                event_id=event.event_id,
+                amount=event.amount,
+                reason="; ".join(s.detail for s in signals) or "High subscription abuse risk",
+                tenant_id=event.tenant_id,
+            )
+            self.store.record_freeze(freeze)
+            freeze_id = freeze.freeze_id
+            self._publish(
+                EventType.SUBSCRIPTION_FROZEN,
+                tenant_id=event.tenant_id,
+                payload=freeze.to_dict(),
+            )
+
+        case_id: str | None = None
+        if self.case_manager is not None and risk_level in {
+            SubscriptionRiskLevel.HIGH,
+            SubscriptionRiskLevel.CRITICAL,
+        }:
+            priority = (
+                CasePriority.CRITICAL
+                if risk_level is SubscriptionRiskLevel.CRITICAL
+                else CasePriority.HIGH
+            )
+            case = self.case_manager.create_case(
+                transaction_id=f"sub:{event.event_id}",
+                amount=event.amount,
+                fraud_score=risk_score,
+                priority=priority,
+                tenant_id=event.tenant_id,
+                metadata={
+                    "source": "subscription_abuse_defense_engine",
+                    "account_id": event.account_id,
+                    "subscription_id": event.subscription_id,
+                    "merchant_id": event.merchant_id,
+                    "action_type": SubscriptionActionType(event.action_type).value,
+                    "plan_tier": PlanTier(event.plan_tier).value,
+                    "freeze_id": freeze_id,
+                    "signals": [SubscriptionSignalType(s.signal_type).value for s in signals],
+                },
+            )
+            case_id = case.case_id
+
+        assessment = SubscriptionAssessment(
+            event_id=event.event_id,
+            account_id=event.account_id,
+            subscription_id=event.subscription_id,
+            merchant_id=event.merchant_id,
+            action_type=event.action_type,
+            plan_tier=event.plan_tier,
+            amount=event.amount,
+            risk_score=risk_score,
+            risk_level=risk_level,
+            defense_action=defense_action,
+            signals=signals,
+            freeze_id=freeze_id,
+            case_id=case_id,
+            tenant_id=event.tenant_id,
+            metadata={"is_virtual_or_prepaid_card": event.is_virtual_or_prepaid_card},
+        )
+        self.store.record_event(event)
+        self.store.record_assessment(assessment)
+
+        self._publish(
+            EventType.SUBSCRIPTION_EVALUATED,
+            tenant_id=event.tenant_id,
+            payload=assessment.to_dict(),
+        )
+        if risk_level in {SubscriptionRiskLevel.HIGH, SubscriptionRiskLevel.CRITICAL}:
+            self._publish(
+                EventType.SUBSCRIPTION_ABUSE_DETECTED,
+                tenant_id=event.tenant_id,
+                payload=assessment.to_dict(),
+            )
+        return assessment
+
+    def resolve_freeze(
+        self,
+        freeze_id: str,
+        *,
+        outcome: SubscriptionFreezeStatus | str,
+        note: str = "",
+    ) -> SubscriptionFreezeRecord:
+        target = SubscriptionFreezeStatus(str(outcome).lower())
+        if target is SubscriptionFreezeStatus.ACTIVE:
+            raise ValueError("Resolution outcome must be 'released' or 'confirmed_abuse_revoked'")
+        freeze = self.store.get_freeze(freeze_id)
+        if freeze is None:
+            raise KeyError(f"Subscription freeze '{freeze_id}' not found")
+        freeze.status = target
+        freeze.resolved_at = _utc_now_iso()
+        freeze.resolution_note = note.strip()
+        if target is SubscriptionFreezeStatus.CONFIRMED_ABUSE_REVOKED:
+            self.store.mark_abuse_identifier(freeze.account_id)
+        self._publish(
+            EventType.SUBSCRIPTION_FREEZE_RESOLVED,
+            tenant_id=freeze.tenant_id,
+            payload=freeze.to_dict(),
+        )
+        return freeze
