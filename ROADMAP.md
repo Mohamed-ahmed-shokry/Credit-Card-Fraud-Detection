@@ -3881,7 +3881,67 @@ Integrate the Phase 67 `RefundFraudDefenseEngine` into `UnifiedRiskOrchestrator`
 - Task 6: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`) and verify Completion Gate with 100% Green CI.
 
 ### Micro-Commits
-- `b7189ca`..`50fee4f`: Defined Phase 68 roadmap and progress record, added `RiskDomain.REFUND_FRAUD` (weight `1.10`) and `CrossSignalPattern.REFUND_TO_FIRST_PARTY_ABUSE_RING` in `risk_orchestrator.py`, extended `CrossEngineAutomationBridge` (`BridgeRuleAction.CORRELATE_REFUND_ABUSE_RING`, `BridgePolicy` refund toggles, `refund_correlations_count`, `refund_engine` wiring, EventBus subscriptions totaling `16`, `_handle_refund_event`, and `correlate_refund_incident`), wired `POST /v1/automation/correlate-refund` and `fraud_automation_bridge_refund_correlations_total` in `api.py`, added `automation-correlate-refund` and `Refund Corr.` summary output in `cli.py`, added unit/API/CLI tests, updated `ARCHITECTURE.md` and `README.md`, and verified full local CI (`1341 passed`, `97.36%` total branch coverage, `build` + `twine check` passed).
+- `b7189ca`..`50fee4f`: Defined Phase 68 roadmap and progress record, added `RiskDomain.REFUND_FRAUD` (weight `1.10`) and `CrossSignalPattern.REFUND_TO_FIRST_PARTY_ABUSE_RING` in `risk_orchestrator.py`, extended `CrossEngineAutomationBridge` (`BridgeRuleAction.CORRELATE_REFUND_ABUSE_RING`, `BridgePolicy` refund toggles, `refund_correlations_count`, `refund_engine` wiring, EventBus subscriptions totaling `16`, `_handle_refund_event`, and `correlate_refund_incident`), wired `POST /v1/automation/correlate-refund` and `fraud_automation_bridge_refund_correlations_total` in `api.py`, added `automation-correlate-refund` and `Refund Corr.` summary output in `cli.py`, added unit/API/CLI tests, updated `ARCHITECTURE.md` and `README.md`, and verified full local CI (`1341 passed`, `97.36%` total branch coverage, `build` + `twine check` passed) and 100% green remote GitHub Actions CI (run `53154876401`, Draft PR #53).
+
+
+## Phase 69 — Subscription, Free-Trial & Recurring Billing Abuse Defense Engine
+
+### Status: In Progress
+
+### Objective & Demonstrable Outcome
+
+Build an in-process, zero-dependency `SubscriptionAbuseDefenseEngine` (`src/fraud_detection/subscription_abuse.py`) that detects multi-account free-trial farming, virtual/prepaid card-cycling evasion, rapid cancel-and-re-signup churn, failed re-bill velocity spikes, shared-identity trial rings, and prior confirmed subscription abuse markers. Place reversible subscription freezes, escalate high-risk cases to `CaseManager`, stream `SUBSCRIPTION_*` lifecycle events to `EventBus`, and expose full REST API (`/v1/subscriptions/*`), Prometheus metrics, and CLI (`subscription-evaluate`, `subscription-freeze-resolve`, `subscription-summary`) workflows.
+
+### Scope
+
+1. **Domain Models (`src/fraud_detection/subscription_abuse.py`)**:
+   - Enums: `PlanTier`, `SubscriptionActionType`, `SubscriptionSignalType`, `SubscriptionRiskLevel`, `SubscriptionDefenseAction`, `SubscriptionFreezeStatus`.
+   - Dataclasses: `SubscriptionEvent`, `SubscriptionRiskSignal`, `SubscriptionFreezeRecord`, `SubscriptionAssessment`.
+2. **EventBus Registration (`src/fraud_detection/events.py`)**:
+   - Add `SUBSCRIPTION_EVALUATED`, `SUBSCRIPTION_ABUSE_DETECTED`, `SUBSCRIPTION_FROZEN`, and `SUBSCRIPTION_FREEZE_RESOLVED`.
+3. **Analyzers, Store & Engine (`src/fraud_detection/subscription_abuse.py`)**:
+   - `TrialFarmingAnalyzer` (shared device/IP/email-alias free-trial farming & virtual/prepaid trial abuse).
+   - `CardCyclingAnalyzer` (card-fingerprint cycling across accounts & failed re-bill velocity).
+   - `ChurnAndPriorAbuseAnalyzer` (rapid cancel-and-resubscribe churning & prior confirmed fraud markers).
+   - `SubscriptionAbuseStore` (bounded capacity, JSON persistence, `list_assessments`, `list_freezes`, `summary`) and `SubscriptionAbuseDefenseEngine` (calibrated scoring, automatic reversible freezes, freeze resolution, `CaseManager` escalation, `EventBus` emission).
+4. **REST API & Metrics (`src/fraud_detection/api.py`)**:
+   - Wire `SubscriptionAbuseDefenseEngine` into `create_app`, add `/v1/subscriptions/evaluate`, `/v1/subscriptions/assessments`, `/v1/subscriptions/freezes`, `/v1/subscriptions/freezes/{freeze_id}/resolve`, `/v1/subscriptions/metrics`, and Prometheus counters.
+5. **CLI Workflows (`src/fraud_detection/cli.py`)**:
+   - Add `subscription-evaluate`, `subscription-freeze-resolve`, and `subscription-summary` commands.
+6. **Documentation**:
+   - Update `ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, and `docs/PROGRESS.md`.
+
+### Acceptance Criteria
+
+1. **AC-1 (Domain Enums & Models)**: `SubscriptionEvent`, `SubscriptionRiskSignal`, `SubscriptionFreezeRecord`, and `SubscriptionAssessment` validate inputs and round-trip via `to_dict()` / `from_dict()` in `tests/test_subscription_abuse.py`.
+2. **AC-2 (Subscription Abuse Analyzers)**: `TrialFarmingAnalyzer`, `CardCyclingAnalyzer`, and `ChurnAndPriorAbuseAnalyzer` accurately detect all 6 signal types.
+3. **AC-3 (Store, Freezes & Defense Engine)**: `SubscriptionAbuseStore` and `SubscriptionAbuseDefenseEngine` enforce bounded eviction, JSON persistence, `list_assessments`/`list_freezes`, calibrated scoring, automatic freezes, freeze resolution, and `CaseManager` escalation.
+4. **AC-4 (EventBus Streaming)**: Lifecycle transitions emit `SUBSCRIPTION_EVALUATED`, `SUBSCRIPTION_ABUSE_DETECTED`, `SUBSCRIPTION_FROZEN`, and `SUBSCRIPTION_FREEZE_RESOLVED` registered in `events.py`.
+5. **AC-5 (REST API & Metrics)**: `/v1/subscriptions/*` endpoints and Prometheus counters work end to end in `tests/test_api.py`.
+6. **AC-6 (CLI Workflows)**: `subscription-evaluate`, `subscription-freeze-resolve`, and `subscription-summary` work end to end in `tests/test_cli.py` and live `fraud-detect.exe` execution.
+7. **AC-7 (All CI-Parity Checks & Remote CI Green)**: All local CI-parity checks and remote GitHub Actions CI runs pass 100%.
+
+### Validation & CI Plan
+
+- Focused unit tests: `python -m pytest tests/test_subscription_abuse.py -q --no-cov`
+- API & CLI integration tests: `python -m pytest tests/test_api.py tests/test_cli.py -k "subscription" -q --no-cov`
+- Full local CI parity: `ruff format --check src tests`, `ruff check src tests`, `mypy src`, `pip_audit --skip-editable`, `pytest --cov=fraud_detection --cov-report=term-missing`, `python -m build`, `twine check dist/*`
+- Remote CI: GitHub Actions `CI` workflow on `phase/subscription-abuse-defense` Draft PR.
+
+### Exclusions
+
+- External billing gateway webhooks (Stripe/Recurly/Chargebee) and dunning retry schedulers (out of scope for in-process zero-dependency reference engine).
+- Cross-engine `AutomationBridge` correlation wiring (deferred to follow-up Phase 70, mirroring Phases 58, 60, 62, 64, 66, and 68).
+
+### Micro-Task Breakdown
+
+- Task 1: Define Phase 69 roadmap & initialize `docs/PROGRESS.md`.
+- Task 2: Create `src/fraud_detection/subscription_abuse.py` domain enums and data models + unit tests in `tests/test_subscription_abuse.py`.
+- Task 3: Register `SUBSCRIPTION_*` events in `src/fraud_detection/events.py`.
+- Task 4: Implement `TrialFarmingAnalyzer`, `CardCyclingAnalyzer`, `ChurnAndPriorAbuseAnalyzer`, `SubscriptionAbuseStore`, and `SubscriptionAbuseDefenseEngine` + unit tests.
+- Task 5: Wire `SubscriptionAbuseDefenseEngine` into `create_app`, add `/v1/subscriptions/*` REST endpoints and Prometheus counters in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
+- Task 6: Add `subscription-evaluate`, `subscription-freeze-resolve`, and `subscription-summary` CLI commands in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
+- Task 7: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`), verify full local CI, push Draft PR #54, and confirm 100% Green remote CI.
 
 
 ## Contributing to the roadmap
