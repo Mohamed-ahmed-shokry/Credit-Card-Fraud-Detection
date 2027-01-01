@@ -3716,6 +3716,64 @@ Ship an in-process, zero-dependency Gift Card, Stored-Value & Prepaid Cash-Out F
 - `0377c80`..`2b2233e`: Implemented `src/fraud_detection/gift_card_fraud.py` (`GiftCardType`, `GiftCardActionType`, `GiftCardSignalType`, `GiftCardRiskLevel`, `GiftCardDefenseAction`, `GiftCardFreezeStatus`, `GiftCardEvent`, `GiftCardRiskSignal`, `GiftCardFreezeRecord`, `GiftCardAssessment`, `BulkPurchaseLaunderingAnalyzer`, `BalanceEnumerationAnalyzer`, `RapidCashOutAnalyzer`, `GiftCardFraudStore`, `GiftCardFraudDefenseEngine`), registered `GIFT_CARD_EVALUATED` / `GIFT_CARD_ABUSE_DETECTED` / `GIFT_CARD_FROZEN` / `GIFT_CARD_FREEZE_RESOLVED` in `events.py`, wired `/v1/gift-cards/*` REST endpoints and Prometheus counters in `api.py`, added `gift-card-evaluate` / `gift-card-freeze-resolve` / `gift-card-summary` CLI commands in `cli.py`, added unit/API/CLI tests (`tests/test_gift_card_fraud.py`, `tests/test_api.py`, `tests/test_cli.py`), updated `ARCHITECTURE.md` and `README.md`, and verified full local CI (`1324 passed`, `97.33%` total branch coverage, `build` + `twine check` passed) and 100% green remote GitHub Actions CI (run `52005994659`).
 
 
+## Phase 66 — Gift Card & Stored-Value ↔ Mule / AML & SOAR Cross-Engine Automation Bridge Integration
+
+### Status: Completed
+
+### Objective & Demonstrable Outcome
+
+Integrate the Phase 65 `GiftCardFraudDefenseEngine` into `UnifiedRiskOrchestrator` and `CrossEngineAutomationBridge` (mirroring Phases 58, 60, 62, and 64) so high-risk gift-card laundering, balance enumeration, and rapid cash-out events automatically correlate into `GIFT_CARD_TO_MULE_CASHOUT_RING` orchestrator assessments, reversible protective card freezes, and SOAR containment playbooks via `EventBus`, REST API, and CLI.
+
+### Scope
+
+1. **Unified Risk Orchestrator (`src/fraud_detection/risk_orchestrator.py`)**:
+   - Add `RiskDomain.GIFT_CARD_FRAUD = "gift_card_fraud"` and default domain weight (`1.10`).
+   - Add `CrossSignalPattern.GIFT_CARD_TO_MULE_CASHOUT_RING = "gift_card_to_mule_cashout_ring"` and `CrossSignalAnalyzer` detection rule.
+2. **Cross-Engine Automation Bridge (`src/fraud_detection/automation_bridge.py`)**:
+   - Add `BridgeRuleAction.CORRELATE_GIFT_CARD_CASHOUT_RING = "correlate_gift_card_cashout_ring"`.
+   - Extend `BridgePolicy` with `auto_forward_gift_card_signals` and `auto_freeze_gift_cards` flags.
+   - Extend `AutomationBridgeStore` summary with `gift_card_correlations_count`.
+   - Wire `gift_card_engine` into `CrossEngineAutomationBridge`, subscribe to `GIFT_CARD_ABUSE_DETECTED` and `GIFT_CARD_FROZEN` events, and implement `_handle_gift_card_event` and `correlate_gift_card_incident(...)` with per-account cooldowns, zero-recursion guard, protective card freeze, orchestrator ingestion, and SOAR containment execution.
+3. **REST API & Prometheus Metrics (`src/fraud_detection/api.py`)**:
+   - Wire `gift_card_engine` into `CrossEngineAutomationBridge` in `create_app`.
+   - Extend `AutomationPolicyRequest` with gift-card toggles, add `POST /v1/automation/correlate-gift-card`, and record `fraud_automation_bridge_gift_card_correlations_total`.
+4. **CLI Workflows (`src/fraud_detection/cli.py`)**:
+   - Wire `GiftCardFraudDefenseEngine` into `_load_automation_state`, add `automation-correlate-gift-card` command, and surface `Gift Card Corr.` in `automation-summary`.
+5. **Documentation**:
+   - Update `ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, and `docs/PROGRESS.md`.
+
+### Acceptance Criteria
+
+1. **AC-1 (Orchestrator Domain & Pattern)**: `RiskDomain.GIFT_CARD_FRAUD` and `CrossSignalPattern.GIFT_CARD_TO_MULE_CASHOUT_RING` are detected and scored in `tests/test_risk_orchestrator.py`.
+2. **AC-2 (Automation Bridge Correlation & EventBus)**: `CrossEngineAutomationBridge` correlates `GIFT_CARD_ABUSE_DETECTED` / `GIFT_CARD_FROZEN` events and explicit `correlate_gift_card_incident(...)` calls into protective card freezes, Orchestrator assessments, and SOAR containment playbooks with cooldown and recursion safety in `tests/test_automation_bridge.py`.
+3. **AC-3 (REST API & Metrics)**: `POST /v1/automation/correlate-gift-card`, policy toggles, and `fraud_automation_bridge_gift_card_correlations_total` work end to end in `tests/test_api.py`.
+4. **AC-4 (CLI Workflows)**: `automation-correlate-gift-card` and `automation-summary` work end to end in `tests/test_cli.py` and live `fraud-detect.exe` execution.
+5. **AC-5 (All CI-Parity Checks & Remote CI Green)**: All local CI-parity checks (`ruff format --check src tests`, `ruff check src tests`, `mypy src`, `pip_audit --skip-editable`, `pytest --cov=fraud_detection --cov-report=term-missing`, `python -m build`, `twine check dist/*`) and remote CI workflow runs pass 100%.
+
+### Validation & CI Plan
+
+- Focused unit tests: `python -m pytest tests/test_risk_orchestrator.py tests/test_automation_bridge.py -q --no-cov`
+- API & CLI integration tests: `python -m pytest tests/test_api.py tests/test_cli.py -k "gift_card or automation" -q --no-cov`
+- Full local CI parity: `ruff format --check src tests`, `ruff check src tests`, `mypy src`, `pip_audit --skip-editable`, `pytest --cov=fraud_detection --cov-report=term-missing`, `python -m build`, `twine check dist/*`
+- Remote CI: GitHub Actions `CI` workflow on `phase/gift-card-bridge-correlation` Draft PR.
+
+### Exclusions
+
+- External gift-card processor webhooks and live prepaid issuer revocation APIs (out of scope for in-process zero-dependency bridge).
+
+### Micro-Task Breakdown
+
+- Task 1: Define Phase 66 roadmap & initialize `docs/PROGRESS.md`.
+- Task 2: Add `RiskDomain.GIFT_CARD_FRAUD` and `CrossSignalPattern.GIFT_CARD_TO_MULE_CASHOUT_RING` in `src/fraud_detection/risk_orchestrator.py` + unit tests in `tests/test_risk_orchestrator.py`.
+- Task 3: Extend `BridgeRuleAction`, `BridgePolicy`, `AutomationBridgeStore`, and `CrossEngineAutomationBridge` in `src/fraud_detection/automation_bridge.py` for Gift Card ↔ Orchestrator ↔ SOAR correlation + unit tests in `tests/test_automation_bridge.py`.
+- Task 4: Wire `gift_card_engine` into `CrossEngineAutomationBridge`, add `POST /v1/automation/correlate-gift-card`, policy flags, and Prometheus counter in `src/fraud_detection/api.py` + tests in `tests/test_api.py`.
+- Task 5: Add `automation-correlate-gift-card` CLI command and `automation-summary` correlation output in `src/fraud_detection/cli.py` + tests in `tests/test_cli.py`.
+- Task 6: Update documentation (`ARCHITECTURE.md`, `README.md`, `ROADMAP.md`, `docs/PROGRESS.md`) and verify Completion Gate with 100% Green CI.
+
+### Micro-Commits
+- `f86a50b`..`9606252`: Defined Phase 66 roadmap and progress record, added `RiskDomain.GIFT_CARD_FRAUD` (weight `1.10`) and `CrossSignalPattern.GIFT_CARD_TO_MULE_CASHOUT_RING` in `risk_orchestrator.py`, extended `CrossEngineAutomationBridge` (`BridgeRuleAction.CORRELATE_GIFT_CARD_CASHOUT_RING`, `BridgePolicy` gift-card toggles, `gift_card_correlations_count`, `gift_card_engine` wiring, EventBus subscriptions totaling `14`, `_handle_gift_card_event`, and `correlate_gift_card_incident`), wired `POST /v1/automation/correlate-gift-card` and `fraud_automation_bridge_gift_card_correlations_total` in `api.py`, added `automation-correlate-gift-card` and `Gift Card Corr.` summary output in `cli.py`, added unit/API/CLI tests, updated `ARCHITECTURE.md` and `README.md`, and verified full local CI (`1328 passed`, `97.34%` total branch coverage, `build` + `twine check` passed) and 100% green remote GitHub Actions CI (run `53035158491`).
+
+
 ## Contributing to the roadmap
 
 Open an issue or a pull request that references the relevant phase item.

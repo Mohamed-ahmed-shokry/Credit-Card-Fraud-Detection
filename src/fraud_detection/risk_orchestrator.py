@@ -48,6 +48,7 @@ class RiskDomain(StrEnum):
     CARD_TESTING = "card_testing"
     PROMO_ABUSE = "promo_abuse"
     BNPL_FRAUD = "bnpl_fraud"
+    GIFT_CARD_FRAUD = "gift_card_fraud"
     TRANSACTION = "transaction"
     CUSTOM = "custom"
 
@@ -81,6 +82,7 @@ class CrossSignalPattern(StrEnum):
     CARD_TESTING_TO_MERCHANT_BUST_OUT = "card_testing_to_merchant_bust_out"
     PROMO_ABUSE_TO_FIRST_PARTY_RING = "promo_abuse_to_first_party_ring"
     BNPL_STACKING_TO_SYNTHETIC_FPD_RING = "bnpl_stacking_to_synthetic_fpd_ring"
+    GIFT_CARD_TO_MULE_CASHOUT_RING = "gift_card_to_mule_cashout_ring"
     MULTI_VECTOR_SYNDICATE = "multi_vector_syndicate"
     ESCALATED_REPEAT_OFFENDER = "escalated_repeat_offender"
 
@@ -95,6 +97,7 @@ DEFAULT_DOMAIN_WEIGHTS: dict[str, float] = {
     RiskDomain.CARD_TESTING.value: 1.15,
     RiskDomain.PROMO_ABUSE.value: 1.05,
     RiskDomain.BNPL_FRAUD.value: 1.10,
+    RiskDomain.GIFT_CARD_FRAUD.value: 1.10,
     RiskDomain.TRANSACTION.value: 1.00,
     RiskDomain.CUSTOM.value: 0.90,
 }
@@ -321,6 +324,7 @@ class CrossSignalAnalyzer:
         card_testing = domain_scores.get(RiskDomain.CARD_TESTING.value, 0.0)
         promo_abuse = domain_scores.get(RiskDomain.PROMO_ABUSE.value, 0.0)
         bnpl_fraud = domain_scores.get(RiskDomain.BNPL_FRAUD.value, 0.0)
+        gift_card_fraud = domain_scores.get(RiskDomain.GIFT_CARD_FRAUD.value, 0.0)
         transaction = domain_scores.get(RiskDomain.TRANSACTION.value, 0.0)
 
         if ato >= thr and mule >= thr:
@@ -362,6 +366,12 @@ class CrossSignalAnalyzer:
             rationale.append(
                 f"BNPL installment stacking/FPD ({bnpl_fraud:.2f}) + synthetic/first-party risk "
                 f"({max(synthetic, first_party, ato):.2f}) indicates organized BNPL bust-out ring"
+            )
+        if gift_card_fraud >= thr and (mule >= thr or aml >= thr or ato >= thr):
+            patterns.append(CrossSignalPattern.GIFT_CARD_TO_MULE_CASHOUT_RING)
+            rationale.append(
+                f"Gift-card fraud ({gift_card_fraud:.2f}) + mule/AML/ATO risk "
+                f"({max(mule, aml, ato):.2f}) indicates stored-value cash-out ring"
             )
 
         elevated_domains = [d for d, s in domain_scores.items() if s >= thr]

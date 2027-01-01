@@ -11946,6 +11946,7 @@ def _load_automation_state(
                 card_testing_engine=card_testing,
                 promo_abuse_engine=PromoAbuseDefenseEngine(),
                 bnpl_engine=BnplFraudDefenseEngine(),
+                gift_card_engine=GiftCardFraudDefenseEngine(),
             ),
             store,
         )
@@ -11966,6 +11967,7 @@ def _load_automation_state(
             card_testing_engine=card_testing,
             promo_abuse_engine=PromoAbuseDefenseEngine(),
             bnpl_engine=BnplFraudDefenseEngine(),
+            gift_card_engine=GiftCardFraudDefenseEngine(),
         ),
         store,
     )
@@ -12074,6 +12076,7 @@ def automation_summary(
         typer.echo(f"  Card-Testing Corr.:   {summary_data['card_testing_correlations_count']}")
         typer.echo(f"  Promo Abuse Corr.:    {summary_data['promo_abuse_correlations_count']}")
         typer.echo(f"  BNPL Corr.:           {summary_data['bnpl_correlations_count']}")
+        typer.echo(f"  Gift Card Corr.:      {summary_data['gift_card_correlations_count']}")
         for status_key, cnt in summary_data["by_status"].items():
             typer.echo(f"    {status_key:22s}: {cnt}")
     else:
@@ -12255,6 +12258,55 @@ def automation_correlate_bnpl(
         typer.echo(f"Status:            {BridgeDispatchStatus(record.status).value}")
         typer.echo(f"SOAR Execution:    {record.soar_execution_id or 'none'}")
         typer.echo(f"Installment Hold:  {record.metadata.get('plan_hold_id') or 'none'}")
+        patterns = record.metadata.get("patterns_detected", [])
+        typer.echo(f"Patterns Detected: {', '.join(patterns) if patterns else 'none'}")
+    else:
+        typer.echo(json.dumps(record.to_dict(), indent=2))
+
+
+@app.command("automation-correlate-gift-card")
+def automation_correlate_gift_card(
+    account_id: Annotated[str, typer.Option("--account", help="Suspected gift-card account ID.")],
+    card_id: Annotated[str, typer.Option("--card", help="Gift card identifier.")] = "unknown",
+    merchant_id: Annotated[str, typer.Option("--merchant", help="Merchant identifier.")] = (
+        "unknown"
+    ),
+    amount: Annotated[float, typer.Option("--amount", help="Gift card transaction amount.")] = 0.0,
+    score: Annotated[float, typer.Option("--score", help="Gift-card risk score (0-1).")] = 0.88,
+    tenant_id: Annotated[str, typer.Option("--tenant-id", "-t", help="Tenant identifier.")] = (
+        "default"
+    ),
+    store_file: Annotated[
+        Path,
+        typer.Option("--store-file", "-s", help="Path to automation bridge state JSON file."),
+    ] = Path("automation_bridge_store.json"),
+    output_format: Annotated[
+        str, typer.Option("--format", "-f", help="Output format (table or json).")
+    ] = "table",
+) -> None:
+    """Correlate gift-card cash-out risk with card freeze, Orchestrator, and SOAR."""
+    if not 0.0 <= score <= 1.0:
+        _abort("score must be between 0.0 and 1.0")
+    if amount < 0.0:
+        _abort("amount must be non-negative")
+    bridge, store = _load_automation_state(store_file)
+    record = bridge.correlate_gift_card_incident(
+        account_id=account_id,
+        card_id=card_id,
+        merchant_id=merchant_id,
+        amount=amount,
+        risk_score=score,
+        tenant_id=tenant_id,
+        source_event_type="cli.automation_correlate_gift_card",
+    )
+    _save_automation_state(store, store_file)
+    if output_format.lower() == "table":
+        typer.echo(f"Dispatch ID:       {record.dispatch_id}")
+        typer.echo(f"Account:           {record.entity_id}")
+        typer.echo(f"Action:            {BridgeRuleAction(record.action).value}")
+        typer.echo(f"Status:            {BridgeDispatchStatus(record.status).value}")
+        typer.echo(f"SOAR Execution:    {record.soar_execution_id or 'none'}")
+        typer.echo(f"Card Freeze:       {record.metadata.get('freeze_id') or 'none'}")
         patterns = record.metadata.get("patterns_detected", [])
         typer.echo(f"Patterns Detected: {', '.join(patterns) if patterns else 'none'}")
     else:

@@ -34,6 +34,12 @@ from fraud_detection.card_testing import (
 )
 from fraud_detection.cases import CaseManager
 from fraud_detection.events import EventBus, EventType, FraudDomainEvent
+from fraud_detection.gift_card_fraud import (
+    GiftCardActionType,
+    GiftCardEvent,
+    GiftCardFraudDefenseEngine,
+    GiftCardType,
+)
 from fraud_detection.mule_detection import MuleDetectionEngine
 from fraud_detection.promo_abuse import (
     LoyaltyWalletFreeze,
@@ -307,7 +313,7 @@ def test_cross_engine_bridge_live_event_bus_cascade_and_wallet_feedback() -> Non
     assert noop_rec.soar_execution_id is None
     assert noop_rec.suspended_token_ids == []
 
-    assert bridge.detach() == 12
+    assert bridge.detach() == 14
     assert bridge.is_attached is False
     assert bridge.detach() == 0
 
@@ -830,3 +836,116 @@ def test_bnpl_to_synthetic_fpd_bridge_correlation_and_event_bus() -> None:
     assert bare_bnpl.status is BridgeDispatchStatus.EXECUTED
     assert bare_bnpl.soar_execution_id is None
     assert bare_bnpl.metadata["plan_hold_id"] is None
+
+
+def test_gift_card_to_mule_cashout_bridge_correlation_and_event_bus() -> None:
+    """Validate Phase 66 Gift Card <-> Orchestrator <-> SOAR bridge correlation."""
+    bus = EventBus()
+    case_mgr = CaseManager()
+    orch = UnifiedRiskOrchestrator(case_manager=case_mgr, event_bus=bus)
+    soar = SoarEngine(case_manager=case_mgr, event_bus=bus)
+    gift_card_engine = GiftCardFraudDefenseEngine(case_manager=case_mgr, event_bus=bus)
+
+    bridge = CrossEngineAutomationBridge(
+        event_bus=bus,
+        orchestrator=orch,
+        soar_engine=soar,
+        gift_card_engine=gift_card_engine,
+        policy=BridgePolicy(cooldown_seconds=300),
+    )
+    assert bridge.attach() is True
+
+    # 1. Prior fraud flag + bulk e-gift laundering triggers GIFT_CARD_FROZEN /
+    #    GIFT_CARD_ABUSE_DETECTED -> auto-correlates via EventBus
+    gift_card_engine.store.mark_fraud_identifier("acct_gc_bridge_1")
+    assessment = gift_card_engine.evaluate_event(
+        GiftCardEvent(
+            account_id="acct_gc_bridge_1",
+            card_id="card_gc_bridge_1",
+            merchant_id="merch_egift_1",
+            action_type=GiftCardActionType.PURCHASE,
+            card_type=GiftCardType.DIGITAL_EGIFT,
+            amount=1500.0,
+            quantity=10,
+            purchaser_email="buyer@example.com",
+            recipient_email="cashout@throwaway.test",
+            account_age_hours=1.5,
+            device_id="dev_gc_bridge_1",
+            tenant_id="t_gc",
+        )
+    )
+    assert assessment.freeze_id is not None
+
+    executed = bridge.store.list_dispatches(
+        action=BridgeRuleAction.CORRELATE_GIFT_CARD_CASHOUT_RING,
+        status=BridgeDispatchStatus.EXECUTED,
+        tenant_id="t_gc",
+    )
+    assert len(executed) >= 1
+    first = executed[0]
+    assert first.soar_execution_id is not None
+    assert first.orchestrator_signal_id is not None
+    assert first.metadata["freeze_id"] == assessment.freeze_id
+    assert (
+        CrossSignalPattern.GIFT_CARD_TO_MULE_CASHOUT_RING.value
+        in first.metadata["patterns_detected"]
+    )
+    assert bridge.store.summary()["gift_card_correlations_count"] >= 1
+
+    # 2. Second correlation within cooldown window -> SKIPPED_COOLDOWN
+    cooled = bridge.correlate_gift_card_incident(
+        account_id="acct_gc_bridge_1",
+        card_id="card_gc_bridge_1",
+        merchant_id="merch_egift_1",
+        amount=500.0,
+        risk_score=0.90,
+        tenant_id="t_gc",
+    )
+    assert cooled.status is BridgeDispatchStatus.SKIPPED_COOLDOWN
+
+    # 3. Manual correlation for fresh account creates a new protective freeze
+    manual = bridge.correlate_gift_card_incident(
+        account_id="acct_gc_bridge_2",
+        card_id="card_gc_bridge_2",
+        merchant_id="merch_egift_2",
+        amount=900.0,
+        risk_score=0.88,
+        tenant_id="t_gc",
+    )
+    assert manual.status is BridgeDispatchStatus.EXECUTED
+    assert manual.metadata["freeze_id"] is not None
+    created_freeze = gift_card_engine.store.get_freeze(manual.metadata["freeze_id"])
+    assert created_freeze is not None
+    assert created_freeze.card_id == "card_gc_bridge_2"
+
+    # 4. Event missing account_id is ignored safely
+    assert (
+        bridge.handle_event(
+            FraudDomainEvent(
+                event_type=EventType.GIFT_CARD_ABUSE_DETECTED,
+                tenant_id="t_gc",
+                payload={"card_id": "card_only"},
+            )
+        )
+        is None
+    )
+
+    # 5. Paused bridge -> SKIPPED_DISABLED & policy round-trip
+    bridge.pause()
+    paused = bridge.correlate_gift_card_incident(account_id="acct_gc_paused")
+    assert paused.status is BridgeDispatchStatus.SKIPPED_DISABLED
+    bridge.resume()
+
+    pol = BridgePolicy.from_dict(
+        {
+            "auto_forward_gift_card_signals": False,
+            "auto_freeze_gift_cards": False,
+            "cooldown_seconds": 0,
+        }
+    )
+    assert pol.to_dict()["auto_freeze_gift_cards"] is False
+    bare = CrossEngineAutomationBridge(policy=pol)
+    bare_gc = bare.correlate_gift_card_incident(account_id="acct_gc_bare", risk_score=0.75)
+    assert bare_gc.status is BridgeDispatchStatus.EXECUTED
+    assert bare_gc.soar_execution_id is None
+    assert bare_gc.metadata["freeze_id"] is None

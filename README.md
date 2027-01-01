@@ -2559,6 +2559,27 @@ FastAPI Gift-Card Fraud Defense REST endpoints:
 - `GET /v1/gift-cards/metrics`: Inspect operational gift-card counts, protected amount, and freeze statuses.
 - Prometheus metrics: `fraud_gift_card_evaluations_total`, `fraud_gift_card_signals_total`, `fraud_gift_card_freezes_total`.
 
+### Gift Card & Stored-Value ↔ Mule / AML & SOAR Bridge Correlation (Phase 66)
+
+```bash
+# Correlate gift-card cash-out risk with protective card freeze, Orchestrator, and SOAR
+fraud-detect automation-correlate-gift-card \
+  --account acct_gc_101 \
+  --card card_gc_909 \
+  --merchant merch_egift_1 \
+  --amount 1200.0 \
+  --score 0.91 \
+  --format table
+
+# View cross-engine automation bridge summary (includes Gift Card Corr.)
+fraud-detect automation-summary --format table
+```
+
+FastAPI Gift-Card Bridge Correlation REST endpoint:
+- `POST /v1/automation/correlate-gift-card`: Correlate gift-card cash-out risk into a protective `GiftCardFreezeRecord`, `UnifiedRiskOrchestrator` (`GIFT_CARD_TO_MULE_CASHOUT_RING`) assessment, and `SoarEngine` containment playbook.
+- Policy toggles on `POST /v1/automation/policy`: `auto_forward_gift_card_signals`, `auto_freeze_gift_cards`.
+- Prometheus metric: `fraud_automation_bridge_gift_card_correlations_total`.
+
 ## Reference label-delay analysis
 
 

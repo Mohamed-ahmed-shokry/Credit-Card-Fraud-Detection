@@ -2833,6 +2833,8 @@ class AutomationPolicyRequest(BaseModel):
     auto_freeze_promo_wallets: bool = True
     auto_forward_bnpl_signals: bool = True
     auto_hold_bnpl_plans: bool = True
+    auto_forward_gift_card_signals: bool = True
+    auto_freeze_gift_cards: bool = True
     min_soar_risk_level: UnifiedRiskLevel = UnifiedRiskLevel.HIGH
     cooldown_seconds: int = Field(default=300, ge=0)
 
@@ -2846,6 +2848,19 @@ class AutomationBnplCorrelateRequest(BaseModel):
     merchant_id: str = Field(default="unknown", min_length=1)
     principal_amount: float = Field(default=0.0, ge=0.0)
     risk_score: float = Field(default=0.87, ge=0.0, le=1.0)
+    tenant_id: str = Field(default="default", min_length=1)
+
+
+class AutomationGiftCardCorrelateRequest(BaseModel):
+    """Request payload for manually correlating gift-card cash-out risk with Orchestrator/SOAR."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    account_id: str = Field(..., min_length=1)
+    card_id: str = Field(default="unknown", min_length=1)
+    merchant_id: str = Field(default="unknown", min_length=1)
+    amount: float = Field(default=0.0, ge=0.0)
+    risk_score: float = Field(default=0.88, ge=0.0, le=1.0)
     tenant_id: str = Field(default="default", min_length=1)
 
 
@@ -4115,6 +4130,12 @@ def create_app(
         ["tenant_id"],
         registry=metrics_registry,
     )
+    automation_bridge_gift_card_correlations_counter = Counter(
+        "fraud_automation_bridge_gift_card_correlations_total",
+        "Total gift-card cash-out to mule ring correlations executed by the bridge.",
+        ["tenant_id"],
+        registry=metrics_registry,
+    )
     app_scam_evaluations_counter = Counter(
         "fraud_app_scam_evaluations_total",
         "Total Authorized Push Payment (APP) scam evaluations performed.",
@@ -4870,6 +4891,7 @@ def create_app(
             card_testing_engine=resolved_card_testing_engine,
             promo_abuse_engine=resolved_promo_abuse_engine,
             bnpl_engine=resolved_bnpl_engine,
+            gift_card_engine=resolved_gift_card_engine,
         )
         resolved_automation_bridge.attach()
         application.state.automation_bridge = resolved_automation_bridge
@@ -4893,6 +4915,9 @@ def create_app(
         )
         application.state.automation_bridge_bnpl_correlations_counter = (
             automation_bridge_bnpl_correlations_counter
+        )
+        application.state.automation_bridge_gift_card_correlations_counter = (
+            automation_bridge_gift_card_correlations_counter
         )
         resolved_app_scam_engine = app_scam_engine or AppScamDefenseEngine(
             case_manager=application.state.case_manager,
@@ -10376,6 +10401,17 @@ def create_app(
             )
             if bnpl_corr_c is not None:
                 bnpl_corr_c.labels(tenant_id=record.tenant_id).inc()
+        if (
+            BridgeRuleAction(record.action) is BridgeRuleAction.CORRELATE_GIFT_CARD_CASHOUT_RING
+            and BridgeDispatchStatus(record.status) is BridgeDispatchStatus.EXECUTED
+        ):
+            gc_corr_c = getattr(
+                request.app.state,
+                "automation_bridge_gift_card_correlations_counter",
+                None,
+            )
+            if gc_corr_c is not None:
+                gc_corr_c.labels(tenant_id=record.tenant_id).inc()
 
     @application.get(
         "/v1/automation/status",
@@ -10569,6 +10605,37 @@ def create_app(
             risk_score=payload.risk_score,
             tenant_id=payload.tenant_id,
             source_event_type="api.manual_bnpl_correlation",
+        )
+        _record_automation_metrics(request, record)
+        return _automation_dispatch_to_response(record)
+
+    @application.post(
+        "/v1/automation/correlate-gift-card",
+        response_model=AutomationDispatchResponse,
+        responses={500: {"description": "Automation bridge not initialized."}},
+        tags=["automation_bridge"],
+    )
+    async def automation_correlate_gift_card_endpoint(
+        payload: AutomationGiftCardCorrelateRequest,
+        request: Request,
+    ) -> AutomationDispatchResponse | JSONResponse:
+        """Correlate gift-card cash-out risk with card freeze, Orchestrator, and SOAR."""
+        bridge: CrossEngineAutomationBridge | None = getattr(
+            request.app.state, "automation_bridge", None
+        )
+        if bridge is None:
+            return JSONResponse(
+                status_code=500,
+                content={"detail": "Automation bridge not initialized."},
+            )
+        record = bridge.correlate_gift_card_incident(
+            account_id=payload.account_id,
+            card_id=payload.card_id,
+            merchant_id=payload.merchant_id,
+            amount=payload.amount,
+            risk_score=payload.risk_score,
+            tenant_id=payload.tenant_id,
+            source_event_type="api.manual_gift_card_correlation",
         )
         _record_automation_metrics(request, record)
         return _automation_dispatch_to_response(record)

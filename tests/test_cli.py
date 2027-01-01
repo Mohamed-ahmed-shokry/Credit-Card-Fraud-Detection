@@ -12514,3 +12514,102 @@ def test_cli_gift_card_commands(tmp_path: Path) -> None:
     assert summary["total_assessments"] == 2
     assert summary["total_freezes"] == 1
     assert summary["fraud_markers_count"] == 2
+
+
+def test_automation_correlate_gift_card_cli_and_summary(tmp_path: Path) -> None:
+    """Validate automation-correlate-gift-card (table/json/errors) and automation-summary."""
+    store_file = tmp_path / "automation_gc.json"
+
+    # Validation errors
+    bad_score = runner.invoke(
+        app,
+        [
+            "automation-correlate-gift-card",
+            "--account",
+            "a-err",
+            "--score",
+            "1.5",
+            "-s",
+            str(store_file),
+        ],
+    )
+    assert bad_score.exit_code == 2
+
+    bad_amount = runner.invoke(
+        app,
+        [
+            "automation-correlate-gift-card",
+            "--account",
+            "a-err",
+            "--amount",
+            "-50",
+            "-s",
+            str(store_file),
+        ],
+    )
+    assert bad_amount.exit_code == 2
+
+    # Table output on cold-start store
+    res_tbl = runner.invoke(
+        app,
+        [
+            "automation-correlate-gift-card",
+            "--account",
+            "acct-gc-cli-1",
+            "--card",
+            "card-gc-cli-1",
+            "--merchant",
+            "merch-cli-1",
+            "--amount",
+            "1200.0",
+            "--score",
+            "0.91",
+            "-t",
+            "tenant-gc-cli",
+            "-s",
+            str(store_file),
+            "-f",
+            "table",
+        ],
+    )
+    assert res_tbl.exit_code == 0, res_tbl.output
+    assert "correlate_gift_card_cashout_ring" in res_tbl.stdout
+    assert "Card Freeze:" in res_tbl.stdout
+    assert "gcf_" in res_tbl.stdout
+
+    # JSON output on warm-start store
+    res_json = runner.invoke(
+        app,
+        [
+            "automation-correlate-gift-card",
+            "--account",
+            "acct-gc-cli-2",
+            "--card",
+            "card-gc-cli-2",
+            "--merchant",
+            "merch-cli-2",
+            "--amount",
+            "950.0",
+            "--score",
+            "0.89",
+            "-s",
+            str(store_file),
+            "-f",
+            "json",
+        ],
+    )
+    assert res_json.exit_code == 0, res_json.output
+    payload = json.loads(res_json.stdout)
+    assert payload["action"] == "correlate_gift_card_cashout_ring"
+    assert payload["status"] == "executed"
+    assert payload["metadata"]["freeze_id"] is not None
+    assert "gift_card_to_mule_cashout_ring" in payload["metadata"]["patterns_detected"]
+
+    # Summary reports Gift Card Corr. in table and JSON
+    sum_tbl = runner.invoke(app, ["automation-summary", "-s", str(store_file), "-f", "table"])
+    assert sum_tbl.exit_code == 0, sum_tbl.output
+    assert "Gift Card Corr.:" in sum_tbl.stdout
+
+    sum_json = runner.invoke(app, ["automation-summary", "-s", str(store_file), "-f", "json"])
+    assert sum_json.exit_code == 0, sum_json.output
+    assert json.loads(sum_json.stdout)["gift_card_correlations_count"] == 2
