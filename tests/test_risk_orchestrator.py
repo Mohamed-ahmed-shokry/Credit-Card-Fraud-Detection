@@ -480,7 +480,9 @@ def test_refund_to_first_party_abuse_ring_cross_signal_pattern() -> None:
     assessment = orch.evaluate_entity(
         "acct-rf-ring-1",
         signals=[
-            DomainRiskSignal(entity_id="acct-rf-ring-1", domain=RiskDomain.REFUND_FRAUD, score=0.90),
+            DomainRiskSignal(
+                entity_id="acct-rf-ring-1", domain=RiskDomain.REFUND_FRAUD, score=0.90
+            ),
             DomainRiskSignal(entity_id="acct-rf-ring-1", domain=RiskDomain.FIRST_PARTY, score=0.80),
         ],
     )
